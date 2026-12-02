@@ -4,7 +4,9 @@
 test starts with an empty :data:`minty_shared.tokens.SESSIONS` and a fake touch in which every
 sign-in lives - unless the test ends it with ``hub_sessions.end(sid)``. ``hub_sessions.calls``
 lists the sids that were asked about. (v0.9) ``hub_sessions.unreachable()`` makes every touch fail
-as an unreachable accounts-api would (``SessionCheckError``); ``reachable()`` undoes it.
+as an unreachable accounts-api would (``SessionCheckError``); ``reachable()`` undoes it. (v0.30)
+``hub_sessions.owe_terms(sid)`` makes a sign-in's person owe the Terms (``TermsOwedError``);
+``accept_terms(sid)`` clears it.
 """
 
 from __future__ import annotations
@@ -24,6 +26,13 @@ class HubSessions:
         self.ended: set[str] = set()
         self.calls: list[str] = []
         self.down = False
+        self.owing: set[str] = set()
+
+    def owe_terms(self, sid: str) -> None:
+        self.owing.add(sid)
+
+    def accept_terms(self, sid: str) -> None:
+        self.owing.discard(sid)
 
     def end(self, sid: str) -> None:
         self.ended.add(sid)
@@ -34,11 +43,13 @@ class HubSessions:
     def reachable(self) -> None:
         self.down = False
 
-    def touch(self, accounts_api_url: str, secret: str, sid: str, **kwargs: Any) -> bool:
+    def touch(self, accounts_api_url: str, secret: str, sid: str, **kwargs: Any) -> bool | str:
         self.calls.append(sid)
         if self.down:
             raise tokens.SessionCheckError("accounts-api unreachable (hub_sessions.unreachable())")
-        return sid not in self.ended
+        if sid in self.ended:
+            return False
+        return tokens.OWES_TERMS if sid in self.owing else True
 
 
 @pytest.fixture(autouse=True)

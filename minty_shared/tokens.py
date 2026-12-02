@@ -22,6 +22,14 @@
   and past that the request is refused: :class:`SessionCheckUnavailableError`, which each API answers
   503 with its sentence. Nobody is signed out by an outage; a sign-in already known to have ended
   stays ended.
+* **The Terms behind a sign-in** (v0.30, the T&C rework, 2026-12-02: fail closed): the touch's 200
+  also says whether the person still owes Minty's Terms (``{"alive": true, "terms_owed": false}``).
+  Only an explicit ``false`` clears them - owed, missing or unreadable all count as owed - and a
+  sign-in owing them is refused with :class:`TermsOwedError`, which each API answers 403 with
+  :func:`terms_owed_body` (``code: "terms_acceptance_required"``); the app sends the person to the
+  hub's acceptance panel. Only "alive and nothing owed" is remembered, so a person who has just
+  accepted passes on their very next request, and an earlier confirmation never vouches for a
+  sign-in through an outage once it was found owing.
 * **Telling the two 401s apart** (v0.8, owner 2026-11-19: "Instead of an Unauthorized error, show
   a pop-up that the session has expired"): :func:`session_ended` - the token is ours (expiry
   ignored) and its sign-in has ended - lets an API add ``"reason": "session_expired"`` to its 401
@@ -42,7 +50,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import jwt
 
@@ -62,6 +70,10 @@ SESSION_TOUCH_TIMEOUT_SECONDS = 5
 SESSION_CHECK_GRACE_SECONDS = 300
 #: v0.9: what a request refused for that says (each API answers it 503).
 SESSION_CHECK_UNAVAILABLE = "Minty can't check your sign-in just now. Try again in a minute."
+#: v0.30: what the touch answers for a sign-in whose person still owes the Terms, and the refusal.
+OWES_TERMS = "owes_terms"
+TERMS_ACCEPTANCE_REQUIRED = "terms_acceptance_required"
+TERMS_OWED = "Accept Minty's terms to continue."
 #: Past this many remembered ``sid``s, the ones older than a check are dropped.
 _SESSION_CACHE_LIMIT = 4096
 
@@ -125,11 +137,25 @@ class SessionCheckUnavailableError(Exception):
         super().__init__(message)
 
 
+class TermsOwedError(Exception):
+    """v0.30: the sign-in lives but its person still owes Minty's Terms (or accounts-api did not
+    say they don't): refuse the request - each API answers 403 with :func:`terms_owed_body`."""
+
+    def __init__(self, message: str = TERMS_OWED) -> None:
+        super().__init__(message)
+
+
+def terms_owed_body() -> dict[str, str]:
+    """The body of the 403 a request refused with :class:`TermsOwedError` gets."""
+    return {"error": TERMS_OWED, "code": TERMS_ACCEPTANCE_REQUIRED}
+
+
 def touch_over_http(
     accounts_api_url: str, secret: str, sid: str, *, timeout: float = SESSION_TOUCH_TIMEOUT_SECONDS
-) -> bool:
+) -> bool | str:
     """Ask minty-accounts-api whether the hub session ``sid`` names still lives, keeping it alive
-    if so: True on 200, False on 410 (it has ended), else :class:`SessionCheckError` - a 404
+    if so: True on 200 whose body says ``"terms_owed": false``, :data:`OWES_TERMS` on any other 200
+    (v0.30: fail closed), False on 410 (it has ended), else :class:`SessionCheckError` - a 404
     included, so an accounts-api without the route never signs anyone out."""
     if not accounts_api_url:
         raise SessionCheckError("ACCOUNTS_API_URL is not set")
@@ -141,19 +167,27 @@ def touch_over_http(
         headers={"Content-Type": "application/json", **assertion_headers(assertion)},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout):  # noqa: S310 - our own configured address
-            return True
+        with urllib.request.urlopen(request, timeout=timeout) as answer:  # noqa: S310 - our own address
+            raw = answer.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 410:
             return False
         raise SessionCheckError(f"accounts-api answered {exc.code}") from exc
     except (OSError, TimeoutError) as exc:  # URLError is an OSError
         raise SessionCheckError(f"accounts-api unreachable: {exc}") from exc
+    try:
+        body: Any = json.loads(raw or b"null")
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and cast(dict[str, Any], body).get("terms_owed") is False:
+        return True
+    return OWES_TERMS
 
 
 class SessionGate:
     """Whether a token's hub session lives, asked at most once per ``interval`` per ``sid`` in this
-    process. ``touch(sid)`` answers True (alive, kept alive), False (ended) or raises
+    process. ``touch(sid)`` answers True (alive, kept alive), False (ended), :data:`OWES_TERMS`
+    (alive, Terms owed: :class:`TermsOwedError`, never remembered - v0.30) or raises
     :class:`SessionCheckError`; then (v0.9) the sign-in is honoured only within ``grace`` of the
     last time it was confirmed alive, else :class:`SessionCheckUnavailableError`."""
 
@@ -171,7 +205,7 @@ class SessionGate:
         self._seen: dict[str, tuple[float, bool, float | None]] = {}
         self._lock = threading.Lock()
 
-    def alive(self, sid: str | None, touch: Callable[[str], bool]) -> bool:
+    def alive(self, sid: str | None, touch: Callable[[str], bool | str]) -> bool:
         if not sid:
             return True  # minted before v0.8: lives until it expires
         now = self._clock()
@@ -181,7 +215,12 @@ class SessionGate:
             return seen[1]
         until = now + self._interval
         try:
-            answer = bool(touch(sid))
+            reply = touch(sid)
+            if reply == OWES_TERMS:
+                with self._lock:
+                    self._seen.pop(sid, None)  # nothing remembered: no grace, asked again next time
+                raise TermsOwedError()
+            answer = bool(reply)
             confirmed = now if answer else None
         except SessionCheckError as exc:
             if seen is not None and not seen[1]:
@@ -228,7 +267,8 @@ SESSIONS = SessionGate()
 def session_alive(sid: str | None, accounts_api_url: str, secret: str) -> bool:
     """Whether the hub session behind a token's ``sid`` lives (see the module note): False means
     refuse the token with a 401, which each app answers by handing the person over again;
-    :class:`SessionCheckUnavailableError` (v0.9) means refuse the request with a 503."""
+    :class:`SessionCheckUnavailableError` (v0.9) means refuse the request with a 503;
+    :class:`TermsOwedError` (v0.30) means refuse it with a 403 (:func:`terms_owed_body`)."""
     return SESSIONS.alive(sid, lambda s: touch_over_http(accounts_api_url, secret, s))
 
 
@@ -264,8 +304,9 @@ def session_ended(
         if touch is None:
             return not session_alive(sid, accounts_api_url, secret)
         return not SESSIONS.alive(sid, touch)
-    except SessionCheckUnavailableError:
-        return False  # cannot tell: a plain 401, renewed quietly - never a 503 on this path
+    except (SessionCheckUnavailableError, TermsOwedError):
+        # cannot tell, or alive: a plain 401, renewed quietly - never a 503 or 403 here
+        return False
 
 
 def mark_session_ended(request: Any) -> None:

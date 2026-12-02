@@ -79,7 +79,16 @@ def test_the_sessions_plugin_fakes_the_touch_and_starts_each_test_empty(pytester
                 tokens.session_alive("s1", "https://a.test", "k")
             hub_sessions.reachable()
             assert tokens.session_alive("s1", "https://a.test", "k") is True
+
+        def test_a_sign_in_can_owe_the_terms(hub_sessions):
+            import pytest
+
+            hub_sessions.owe_terms("s1")
+            with pytest.raises(tokens.TermsOwedError):
+                tokens.session_alive("s1", "https://a.test", "k")
+            hub_sessions.accept_terms("s1")
+            assert tokens.session_alive("s1", "https://a.test", "k") is True
         """
     )
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:django")
-    result.assert_outcomes(passed=3)
+    result.assert_outcomes(passed=4)

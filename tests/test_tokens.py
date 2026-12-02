@@ -211,8 +211,12 @@ def test_forget_empties_the_cache():
 
 
 class _Answer:
-    def __init__(self, status):
+    def __init__(self, status, body=b'{"alive": true, "terms_owed": false}'):
         self.status = status
+        self.body = body
+
+    def read(self):
+        return self.body
 
     def __enter__(self):
         return self
@@ -238,6 +242,8 @@ def _http(monkeypatch, outcome):
             raise urllib.error.HTTPError(request.full_url, outcome, "x", {}, None)
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, bytes):
+            return _Answer(200, outcome)
         return _Answer(outcome)
 
     monkeypatch.setattr(tokens.urllib.request, "urlopen", urlopen)
@@ -374,3 +380,80 @@ def test_the_reason_rides_on_a_marked_request_only():
     assert tokens.unauthorized_reason(marked) == {"reason": "session_expired"}
     assert tokens.unauthorized_reason(plain) == {}
     assert tokens.SESSION_EXPIRED_REASON == "session_expired"
+
+
+# ---- the Terms behind a sign-in (v0.30, the T&C rework 2026-12-02: fail closed) ---------------
+
+
+def test_the_touch_says_whether_terms_are_owed(monkeypatch):
+    _http(monkeypatch, b'{"alive": true, "terms_owed": true}')
+    assert tokens.touch_over_http("https://accounts.test", SECRET, "s1") == tokens.OWES_TERMS
+    _http(monkeypatch, b'{"alive": true, "terms_owed": false}')
+    assert tokens.touch_over_http("https://accounts.test", SECRET, "s1") is True
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"alive": true}', b"", b"not json", b"[]", b'{"alive": true, "terms_owed": "no"}']
+)
+def test_an_answer_that_does_not_clear_the_terms_counts_as_owed(monkeypatch, body):
+    # Fail closed: only an explicit terms_owed=false lets a sign-in through.
+    _http(monkeypatch, body)
+    assert tokens.touch_over_http("https://accounts.test", SECRET, "s1") == tokens.OWES_TERMS
+
+
+def test_a_sign_in_owing_terms_is_refused_and_never_remembered():
+    clock = _Clock()
+    answers = {"s1": tokens.OWES_TERMS}
+    touch, calls = _touches(answers)
+    gate = tokens.SessionGate(clock=clock)
+    with pytest.raises(tokens.TermsOwedError) as refused:
+        gate.alive("s1", touch)
+    assert str(refused.value) == tokens.TERMS_OWED
+    # Accepted a moment later: the very next request asks again and passes.
+    answers["s1"] = True
+    assert gate.alive("s1", touch) is True
+    assert calls == ["s1", "s1"]
+
+
+def test_owing_terms_drops_the_grace_of_an_earlier_confirmation():
+    """Confirmed alive and clear, then owing (new Terms), then accounts-api goes down: the earlier
+    confirmation no longer vouches for the sign-in - refused (503), never let through."""
+    clock = _Clock()
+    answers = {"s1": True}
+    touch, _ = _touches(answers)
+    gate = tokens.SessionGate(clock=clock)
+    assert gate.alive("s1", touch) is True
+    clock.now += 61
+    answers["s1"] = tokens.OWES_TERMS
+    with pytest.raises(tokens.TermsOwedError):
+        gate.alive("s1", touch)
+    answers["s1"] = tokens.SessionCheckError("down")
+    with pytest.raises(tokens.SessionCheckUnavailableError):
+        gate.alive("s1", touch)
+
+
+def test_session_alive_raises_terms_owed(monkeypatch):
+    monkeypatch.setattr(tokens, "touch_over_http", lambda url, secret, sid: tokens.OWES_TERMS)
+    tokens.SESSIONS.forget()
+    try:
+        with pytest.raises(tokens.TermsOwedError):
+            tokens.session_alive("s1", "https://a.test", SECRET)
+    finally:
+        tokens.SESSIONS.forget()
+
+
+def test_a_sign_in_owing_terms_is_no_session_end(monkeypatch):
+    monkeypatch.setattr(tokens, "touch_over_http", lambda url, secret, sid: tokens.OWES_TERMS)
+    tokens.SESSIONS.forget()
+    try:
+        assert tokens.session_ended(_at(-3600, sid="s1"), "https://a.test", SECRET) is False
+    finally:
+        tokens.SESSIONS.forget()
+
+
+def test_the_terms_refusal_body():
+    assert tokens.TERMS_ACCEPTANCE_REQUIRED == "terms_acceptance_required"
+    assert tokens.terms_owed_body() == {
+        "error": "Accept Minty's terms to continue.",
+        "code": "terms_acceptance_required",
+    }
