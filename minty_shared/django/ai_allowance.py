@@ -9,43 +9,49 @@ UPDATE (or a command), never a release.
 is on Vertex's global endpoint, owner 2026-11-23), which ``Policy.reader`` turns into the ``minty_shared.ai.ReaderConfig`` a read uses - each model's price
 (``model_prices``, the user 2026-11-24: ``{"<model>": {"input": n, "output": n, "cached_input": n}}``,
 USD per 1M tokens; every model the policy names must have one, else reading is OFF) - and the
-allowance settings. AI is its own product on the subscription (the user, 2026-11-27):
+allowance settings. The allowance is in Hong Kong dollars and comes with the subscription, never
+billed (the user, 2026-12-02; AI is no longer its own product - no separate AI trial):
 
-* ``default_grant`` - the company's AI TRIAL (``source='trial'``, once per company, ever:
-  ``uq_ai_grant_one_trial``): ``{"tokens": n, "reads": n, "days": n}``, each key optional (at least
-  ``tokens`` or ``reads``; ``days`` = how long the trial runs). It starts with the company's first
-  module subscription (its trial, or a purchase without one) - every company that existed on
-  2026-11-27 was given one from that day instead (minty-db's ``2026-11-27_ai_trial_reset.sql``) -
-  and is written at the first read inside that window. NULL = no trial. Live: 280,000 tokens,
-  30 days.
-* ``cycle_tokens`` - after the trial, one grant per billing period of the company's subscription
-  (``source='cycle'``): the period from the payer's anchor (``minty_shared.periods``, billing's own
-  arithmetic), expiring at the period's end, no rollover. The first one is prorated like billing
-  (elapsed seconds, half away from zero) from the trial's end or the company's first charge when
-  either falls inside the period. Only while some module is paid for and its access stands
-  (subscription-api's ``access_end``: ``app_access_until``, else ``paid_through``, plus the past-due
-  window when past due). NULL = no period grants.
+* ``cycle_hkd`` - one grant (``source='cycle'``, ``hkd_total``) for each stretch of the company's
+  subscription: its module TRIAL (one, from the earliest running trial to the latest trial end,
+  expiring then), then each BILLING PERIOD while it pays (the period from the payer's anchor,
+  ``minty_shared.periods``, billing's own arithmetic), expiring at the period's end, no rollover.
+  A period's grant is prorated like billing (elapsed seconds, whole cents, half away from zero)
+  from the company's first charge when that falls inside the period. A period grant only while
+  some module is paid for and its access stands (subscription-api's ``access_end``:
+  ``app_access_until``, else ``paid_through``, plus the past-due window when past due). Each is
+  written at the first read inside its stretch. NULL = none. Live: HKD 20.
+* ``hkd_per_usd`` - a read's cost (``ai_read.estimated_cost``, USD from ``model_prices``) to the
+  HKD it is charged: ``finish`` keeps it as ``ai_read.cost_hkd``, so a later rate never alters past
+  use. Live: 7.8455 (Google's rate for the HKD billing account).
+* ``user_reads_per_minute`` - one PERSON's speed limit (the user, 2026-12-02): at most this many
+  counted reads (answered, or in flight) in any rolling minute, receipts and invoices together,
+  every company; ``reserve`` refuses the next with ``rate_limited`` until the oldest leaves the
+  minute. NULL = no cap. Live: 10.
 * ``limit_rules`` - extra caps over every company that ALL apply: ``{"reads": n, "tokens": n,
   "period_days": n}``, each key optional; no ``period_days`` = the company's whole life, otherwise
   a rolling window (a daily throttle, say). Live: none.
 
-``ai_grant`` is one allowance given to one company (``tokens_total`` and/or ``reads_total``, an
-optional ``expires_at``): the trial, a period's grant, a top-up given by hand (``manual``), or the
-one-time ``default`` grant every company got before 2026-11-27. ``ai_read`` has one row per read a
-person asks for, CHARGED TO ONE GRANT - the live one with room that expires soonest (no expiry
-last, then the oldest), so a top-up carries over. The trial and period grants are given at the
-read, under the lock, never by a scheduler; until then ``status`` counts them as due, so a page
-is right before the first read. ``reserve`` writes the read ``pending`` before
+``ai_grant`` is one allowance given to one company (``hkd_total``, or ``tokens_total`` and/or
+``reads_total``; an optional ``expires_at``): a module trial's or a period's grant (``cycle``), HKD
+credits Minty support gives (``credit``), a top-up in tokens or reads given by hand (``manual``),
+and - still charged, never given again - the AI trial of 2026-11-27 (``trial``) and the one-time
+``default`` grant before it. ``ai_read`` has one row per read a person asks for, CHARGED TO
+ONE GRANT - the live one with room that expires soonest (no expiry last, then the oldest), so
+credits and top-ups carry over. The trial's and periods' grants are given at the read, under the
+lock, never by a scheduler; until then ``status`` counts them as due, so a page is right before
+the first read. ``reserve`` writes the read ``pending`` before
 the model is called, under a per-company lock (two clicks with room for one: one passes), and
 ``finish`` marks it ``ok`` (a model answered with a valid reply) or ``failed``. What counts against
 a grant (and a rule):
 
 * a READ is an ``ok`` row, or a ``pending`` one younger than ``PENDING_COUNTS_FOR`` (a read in
   flight; a worker that died mid-read stops holding one after that). A failed read never counts;
-* TOKENS are input + output + thinking tokens. A GRANT is charged only the tokens of reads a model
-  answered - a failed read uses none of the company's allowance (owner's rule) - while the extra
-  caps (``limit_rules``, our cost guard) count every billed token, failed reads' too. A grant is
-  used up once its tokens reach its total; the read that crosses it is allowed to finish.
+* TOKENS are input + output + thinking tokens; HKD is the read's ``cost_hkd``. A GRANT is charged
+  only the HKD and tokens of reads a model answered - a failed read uses none of the company's
+  allowance (owner's rule) - while the extra caps (``limit_rules``, our cost guard) count every
+  billed token, failed reads' too. A grant is used up once its HKD (or tokens, or reads) reach its
+  total; the read that crosses it is allowed to finish.
 
 The page shows ``percent_left`` - how much of the company's live grants is left - and, used up, a
 disabled button with the reason.
@@ -64,9 +70,9 @@ from __future__ import annotations
 import logging
 import math
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.apps import apps
@@ -79,12 +85,20 @@ from minty_shared.periods import period_containing, prorate
 
 logger = logging.getLogger("minty-shared.ai")
 
-#: ``ai_grant.source``: the AI trial, a billing period's grant, a top-up by hand, and the one-time
-#: grant before 2026-11-27.
-SOURCE_TRIAL = "trial"
+#: ``ai_grant.source``: a module trial's or billing period's grant, HKD credits and a top-up in
+#: tokens or reads given by hand; the AI trial (2026-11-27) and the one-time grant before it are
+#: still charged, never given.
 SOURCE_CYCLE = "cycle"
+SOURCE_CREDIT = "credit"
 SOURCE_MANUAL = "manual"
+SOURCE_TRIAL = "trial"
 SOURCE_DEFAULT = "default"
+
+#: HKD to the cent on a grant, to six places on a read (``ai_read.cost_hkd``).
+CENT = Decimal("0.01")
+READ_COST_PLACES = Decimal("0.000001")
+#: Most HKD one grant may hold (``ai_grant.hkd_total`` is NUMERIC(10,2)).
+MAX_HKD = Decimal("99999999.99")
 
 #: Who the automatic grants are given by (``ai_grant.granted_by``).
 GRANTED_BY_POLICY = "ai_policy"
@@ -101,8 +115,11 @@ READERS = (READER_RECEIPT, READER_INVOICE)
 #: A reserved read still counts while it may be in flight: two model calls of at most ~25 s each.
 PENDING_COUNTS_FOR = timedelta(minutes=5)
 
+#: The per-person speed limit's window (the user, 2026-12-02: ``ai_policy.user_reads_per_minute``).
+USER_WINDOW = timedelta(minutes=1)
+
 _RULE_KEYS = frozenset({"reads", "tokens", "period_days"})
-_GRANT_KEYS = frozenset({"tokens", "reads", "days"})
+_GRANT_KEYS = frozenset({"tokens", "reads", "hkd", "days"})
 _PRICE_KEYS = frozenset({"input", "output", "cached_input"})
 
 
@@ -119,11 +136,13 @@ class Rule:
 
 @dataclass(frozen=True)
 class GrantSpec:
-    """A grant's size before it is given: tokens and/or reads, and days until it expires."""
+    """A grant's size before it is given: HKD (credits) or tokens and/or reads (a top-up), and
+    days until it expires."""
 
     tokens: int | None = None
     reads: int | None = None
     days: int | None = None
+    hkd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -151,10 +170,11 @@ class Policy:
     primary_model: str
     backup_model: str | None
     rules: tuple[Rule, ...]
-    default_grant: GrantSpec | None = None
     settings: ReaderSettings = ReaderSettings()
     prices: tuple[tuple[str, ai.ModelPrice], ...] = ()
-    cycle_tokens: int | None = None
+    cycle_hkd: Decimal | None = None
+    hkd_per_usd: Decimal = Decimal("7.8455")  # the column's default
+    user_reads_per_minute: int | None = None  # None = no cap (the column's default is 10)
 
     @property
     def models(self) -> list[str]:
@@ -199,6 +219,8 @@ class GrantUsage:
     reads_used: int = 0
     source: str = SOURCE_MANUAL
     created_at: datetime | None = None
+    hkd_total: Decimal | None = None
+    hkd_used: Decimal = Decimal(0)
 
     def live(self, now: datetime) -> bool:
         return self.expires_at is None or self.expires_at > now
@@ -208,17 +230,24 @@ class GrantUsage:
             self.live(now)
             and (self.tokens_total is None or self.tokens_used < self.tokens_total)
             and (self.reads_total is None or self.reads_used < self.reads_total)
+            and (self.hkd_total is None or self.hkd_used < self.hkd_total)
         )
+
+    @property
+    def hkd_left(self) -> Decimal | None:
+        return None if self.hkd_total is None else max(Decimal(0), self.hkd_total - self.hkd_used)
 
 
 @dataclass(frozen=True)
 class Allowance:
     """Where a company stands. ``percent_left`` is how much of its open grants (live, with room) is
-    left (by tokens when they have token caps, else by reads); ``reads_limit``/``reads_left`` come
+    left (by HKD when they have HKD caps, else tokens, else reads); ``hkd_left`` the HKD its open
+    HKD grants still hold (None when none is in HKD); ``reads_limit``/``reads_left`` come
     from read caps (the tightest rule, else the open grants), None when nothing counts reads. ``blocked`` = no
     live grant has room, or a rule is used up; ``resumes_at`` is when reading comes back by itself
-    - the rules' windows moving, the next billing period's grant, or the trial handing over to the
-    period grants - (None = not blocked, or blocked until someone gives a grant)."""
+    - the rules' windows moving, the next billing period's grant, or an activated module trial
+    handing over to the period grants - (None = not blocked, or blocked until someone gives a
+    grant)."""
 
     reads_used: int | None
     reads_limit: int | None
@@ -226,9 +255,14 @@ class Allowance:
     blocked: bool
     resumes_at: datetime | None
     percent_left: int | None = None
+    hkd_left: Decimal | None = None
+    #: The person's own speed limit stopped this read (``reserve`` only; never the page's status).
+    rate_limited: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "hkd_left": None if self.hkd_left is None else str(self.hkd_left),
+            "rate_limited": self.rate_limited,
             "reads_used": self.reads_used,
             "reads_limit": self.reads_limit,
             "reads_left": self.reads_left,
@@ -242,6 +276,7 @@ class Allowance:
 
 #: ``entity_module_subscription.phase`` values the allowance reads (subscription-api's).
 PHASE_ACTIVE = "active"
+PHASE_TRIAL = "trial"
 PHASE_PAST_DUE = "past_due"
 PHASE_SCHEDULED_CANCEL = "scheduled_cancel"
 
@@ -255,6 +290,11 @@ class ModuleTerm:
     trial_end: datetime | None = None
     app_access_until: datetime | None = None
     first_billed_at: datetime | None = None
+    activated: bool = False  # it has a payer: a trial turns into a paid module at its end
+
+    def trialling(self, now: datetime) -> bool:
+        """On its free trial now (subscription-api's ``trial`` phase, before ``trial_end``)."""
+        return self.phase == PHASE_TRIAL and self.trial_end is not None and self.trial_end > now
 
     @property
     def paying(self) -> bool:
@@ -303,20 +343,21 @@ class Subscription:
 
 @dataclass(frozen=True)
 class DueGrant:
-    """A grant the company is due now but has not been given: the trial, or this period's."""
+    """A grant the company is due now but has not been given: its module trial's or this
+    period's, in HKD."""
 
     source: str
-    tokens: int | None
-    reads: int | None
-    expires_at: datetime | None
+    hkd: Decimal
+    expires_at: datetime
 
     def usage(self) -> GrantUsage:
         return GrantUsage(
             id=None,
-            tokens_total=self.tokens,
-            reads_total=self.reads,
+            tokens_total=None,
+            reads_total=None,
             expires_at=self.expires_at,
             source=self.source,
+            hkd_total=self.hkd,
         )
 
 
@@ -332,54 +373,46 @@ def plan_grants(
     grants: list[GrantUsage], subscription: Subscription, policy: Policy, now: datetime
 ) -> GrantPlan:
     """What ``grants`` (the company's, as given) lack now under ``policy``, and when the next
-    automatic grant comes. Pure.
+    automatic grant comes. Pure. Nothing without ``cycle_hkd``.
 
-    * The TRIAL: none given yet, ``default_grant`` set and the company has a module row - it runs
-      ``days`` from the first row's ``created_at``; due only inside that window.
-    * A PERIOD'S GRANT: after the trial (or with no trial), ``cycle_tokens`` set, an anchor, and a
-      paid module whose access is still running. One per period - one created inside it counts,
-      ended early or not - prorated from the latest of the period's start, the trial's end and
-      the company's first charge.
+    * PAYING (an anchor, and a paid module whose access is still running): this billing period's
+      grant, expiring at its end. One per period - one created inside it (after the company's
+      first charge) counts, ended early or not - prorated in whole cents from that first charge
+      when it falls in the period.
+    * Not paying, a module ON ITS TRIAL: one grant, full size, from the earliest running trial's
+      start to the latest trial end (two modules' trials share it) - one created inside that
+      window counts. An activated trial (a payer set) hands over to the period grants at its end.
     """
-    trial = next((g for g in grants if g.source == SOURCE_TRIAL), None)
-    due: list[DueGrant] = []
-    has_trial = trial is not None
-    trial_end = trial.expires_at if trial is not None else None
-    spec = policy.default_grant
-    if trial is None and spec is not None and subscription.modules:
-        start = min(m.created_at for m in subscription.modules)
-        end = start + timedelta(days=spec.days) if spec.days else None
-        if end is None or now < end:
-            due.append(DueGrant(SOURCE_TRIAL, spec.tokens, spec.reads, end))
-        has_trial, trial_end = True, end
+    size = policy.cycle_hkd
+    if not size:
+        return GrantPlan()
 
-    next_at = None
-    tokens = policy.cycle_tokens
+    def given(start: datetime, end: datetime) -> bool:
+        return any(
+            g.source == SOURCE_CYCLE and g.created_at is not None and start <= g.created_at < end
+            for g in grants
+        )
+
     until, renews = subscription.paid_access()
-    if tokens and subscription.anchor_at is not None and until is not None and until > now:
-        if has_trial and (trial_end is None or now < trial_end):
-            # the AI trial runs its full length; the period grants start when it ends
-            if trial_end is not None and (renews or until > trial_end):
-                next_at = trial_end
-        else:
-            period = period_containing(subscription.anchor_at, now)
-            starts = [period.start]
-            if trial_end is not None:
-                starts.append(trial_end)
-            if subscription.first_billed_at is not None:
-                starts.append(subscription.first_billed_at)
-            size = prorate(tokens, period, max(starts))
-            given = any(
-                g.source == SOURCE_CYCLE
-                and g.created_at is not None
-                and period.contains(g.created_at)
-                for g in grants
-            )
-            if size > 0 and not given:
-                due.append(DueGrant(SOURCE_CYCLE, size, None, period.end))
-            if renews or until > period.end:
-                next_at = period.end
-    return GrantPlan(tuple(due), next_at)
+    if subscription.anchor_at is not None and until is not None and until > now:
+        period = period_containing(subscription.anchor_at, now)
+        start = period.start
+        if subscription.first_billed_at is not None:
+            start = max(start, subscription.first_billed_at)
+        cents = prorate(int(size / CENT), period, start)
+        due: tuple[DueGrant, ...] = ()
+        # from the first charge: a trial's grant made earlier in this period is not this period's
+        if cents > 0 and not given(start, period.end):
+            due = (DueGrant(SOURCE_CYCLE, Decimal(cents) * CENT, period.end),)
+        return GrantPlan(due, period.end if renews or until > period.end else None)
+
+    trials = [m for m in subscription.modules if m.trialling(now)]
+    if not trials:
+        return GrantPlan()
+    start = min(m.created_at for m in trials)
+    end = max(m.trial_end for m in trials if m.trial_end is not None)
+    due = () if given(start, end) else (DueGrant(SOURCE_CYCLE, size, end),)
+    return GrantPlan(due, end if any(m.activated for m in trials) else None)
 
 
 # --------------------------------------------------------------------------- the policy
@@ -417,21 +450,42 @@ def parse_rules(raw: Any) -> tuple[Rule, ...]:
     return tuple(rules)
 
 
-def parse_grant(raw: Any, where: str = "default_grant") -> GrantSpec | None:
-    """A grant's size (``ai_policy.default_grant``, or one being given), or ``PolicyError``."""
+def _hkd(value: Any, name: str) -> Decimal:
+    """A positive HKD amount to the cent, or ``PolicyError``. A float is read by its text, so 20.1
+    is 20.10, never 20.0999..."""
+    if isinstance(value, bool) or not isinstance(value, int | float | Decimal | str):
+        raise PolicyError(f"{name} must be an amount in HKD, not {value!r}")
+    try:
+        amount = Decimal(str(value).strip())
+    except ArithmeticError:
+        raise PolicyError(f"{name} must be an amount in HKD, not {value!r}") from None
+    if not amount.is_finite() or amount <= 0 or amount > MAX_HKD:
+        raise PolicyError(f"{name} must be more than 0 and at most {MAX_HKD}, not {value!r}")
+    if amount != amount.quantize(CENT):
+        raise PolicyError(f"{name} must be whole cents, not {value!r}")
+    return amount.quantize(CENT)
+
+
+def parse_grant(raw: Any, where: str = "grant") -> GrantSpec | None:
+    """A grant's size (one being given), or ``PolicyError``: HKD (credits) alone, or tokens and/or
+    reads (a top-up); ``days`` optional."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise PolicyError(f'{where} must be an object like {{"tokens": 10000}}')
+        raise PolicyError(f'{where} must be an object like {{"hkd": 20}} or {{"tokens": 10000}}')
     unknown = set(raw) - _GRANT_KEYS
     if unknown:
         raise PolicyError(f"{where} has unknown keys {sorted(unknown)}")
-    if raw.get("tokens") is None and raw.get("reads") is None:
-        raise PolicyError(f"{where} gives nothing: give it tokens, reads or both")
+    hkd, tokens, reads = raw.get("hkd"), raw.get("tokens"), raw.get("reads")
+    if hkd is None and tokens is None and reads is None:
+        raise PolicyError(f"{where} gives nothing: give it hkd, or tokens, reads or both")
+    if hkd is not None and (tokens is not None or reads is not None):
+        raise PolicyError(f"{where} is either hkd (credits) or tokens and reads, not both")
     return GrantSpec(
-        tokens=None if raw.get("tokens") is None else _whole(raw["tokens"], "tokens", 1),
-        reads=None if raw.get("reads") is None else _whole(raw["reads"], "reads", 1),
+        tokens=None if tokens is None else _whole(tokens, "tokens", 1),
+        reads=None if reads is None else _whole(reads, "reads", 1),
         days=None if raw.get("days") is None else _whole(raw["days"], "days", 1),
+        hkd=None if hkd is None else _hkd(hkd, "hkd"),
     )
 
 
@@ -496,14 +550,29 @@ def parse_prices(raw: Any, models: list[str]) -> dict[str, ai.ModelPrice]:
     return prices
 
 
+def parse_rate(value: Any) -> Decimal:
+    """``ai_policy.hkd_per_usd``, or ``PolicyError``."""
+    if isinstance(value, bool) or not isinstance(value, int | float | Decimal | str):
+        raise PolicyError(f"hkd_per_usd must be a rate above 0, not {value!r}")
+    try:
+        rate = Decimal(str(value).strip())
+    except ArithmeticError:
+        raise PolicyError(f"hkd_per_usd must be a rate above 0, not {value!r}") from None
+    if not rate.is_finite() or rate <= 0:
+        raise PolicyError(f"hkd_per_usd must be a rate above 0, not {value!r}")
+    return rate
+
+
 def parse_policy(
     primary_model: Any,
     backup_model: Any,
     limit_rules: Any,
-    default_grant: Any = None,
     settings: dict[str, Any] | None = None,
     model_prices: Any = None,
-    cycle_tokens: Any = None,
+    cycle_hkd: Any = None,
+    *,
+    hkd_per_usd: Any,
+    user_reads_per_minute: Any = None,
 ) -> Policy:
     if not isinstance(primary_model, str) or not primary_model.strip():
         raise PolicyError("primary_model is empty")
@@ -515,10 +584,13 @@ def parse_policy(
         primary_model.strip(),
         backup,
         parse_rules(limit_rules),
-        parse_grant(default_grant),
         parse_settings(settings),
         tuple(parse_prices(model_prices, models).items()),
-        None if cycle_tokens is None else _whole(cycle_tokens, "cycle_tokens", 1),
+        None if cycle_hkd is None else _hkd(cycle_hkd, "cycle_hkd"),
+        parse_rate(hkd_per_usd),
+        None
+        if user_reads_per_minute is None
+        else _whole(user_reads_per_minute, "user_reads_per_minute", 1),
     )
 
 
@@ -532,8 +604,11 @@ def load_policy() -> Policy | None:
             "primary_model",
             "backup_model",
             "limit_rules",
-            "default_grant",
             "model_prices",
+            "cycle_hkd",
+            "hkd_per_usd",
+            "user_reads_per_minute",
+            "default_grant",
             "cycle_tokens",
             *SETTING_FIELDS,
         )
@@ -545,15 +620,23 @@ def load_policy() -> Policy | None:
             "(seed_catalogue.sql, or minty-db's 2026-11-18_ai_policy_and_reads.sql)"
         )
         return None
+    for retired in ("default_grant", "cycle_tokens"):
+        if row[retired] is not None:
+            # the AI trial and token-sized period grants ended 2026-12-02 (the user): say so, never
+            # act on them (minty-db's 2026-12-02_ai_hkd_policy.sql clears both)
+            logger.warning(
+                "ai: ai_policy.%s is set but no longer read - the allowance is cycle_hkd", retired
+            )
     try:
         return parse_policy(
             row["primary_model"],
             row["backup_model"],
             row["limit_rules"],
-            row["default_grant"],
             {key: row[key] for key in SETTING_FIELDS},
             row["model_prices"],
-            row["cycle_tokens"],
+            row["cycle_hkd"],
+            hkd_per_usd=row["hkd_per_usd"],
+            user_reads_per_minute=row["user_reads_per_minute"],
         )
     except PolicyError as exc:
         logger.error("ai: ai_policy is unusable (%s) - AI reading is OFF until it is fixed", exc)
@@ -565,6 +648,13 @@ def load_policy() -> Policy | None:
 
 def _percent(remaining: int, total: int) -> int:
     """Rounded UP, so a grant with anything left never reads 0%."""
+    if total <= 0 or remaining <= 0:
+        return 0
+    return min(100, math.ceil(100 * remaining / total))
+
+
+def _percent_of(remaining: Decimal, total: Decimal) -> int:
+    """``_percent`` for HKD."""
     if total <= 0 or remaining <= 0:
         return 0
     return min(100, math.ceil(100 * remaining / total))
@@ -597,10 +687,15 @@ def summarise(
     # top-up after it reads 100%, not a share of everything ever given
     open_grants = [g for g in grants if g.has_room(now)]
     no_grant_room = not open_grants
+    by_hkd = [g for g in open_grants if g.hkd_total is not None]
     by_tokens = [g for g in open_grants if g.tokens_total is not None]
     by_reads = [g for g in open_grants if g.reads_total is not None]
     percent = 0
-    if by_tokens:
+    hkd_left = sum((g.hkd_left or Decimal(0) for g in by_hkd), Decimal(0)) if by_hkd else None
+    if by_hkd:
+        total_hkd = sum((g.hkd_total or Decimal(0) for g in by_hkd), Decimal(0))
+        percent = _percent_of(hkd_left or Decimal(0), total_hkd)
+    elif by_tokens:
         total = sum(g.tokens_total or 0 for g in by_tokens)
         remaining = sum(max(0, (g.tokens_total or 0) - g.tokens_used) for g in by_tokens)
         percent = _percent(remaining, total)
@@ -640,6 +735,7 @@ def summarise(
         blocked=bool(blocking) or no_grant_room,
         resumes_at=resumes_at,
         percent_left=percent,
+        hkd_left=hkd_left,
     )
 
 
@@ -683,6 +779,7 @@ def grants_of_many(
             "entity_id",
             "tokens_total",
             "reads_total",
+            "hkd_total",
             "expires_at",
             "source",
             "created_at",
@@ -701,6 +798,7 @@ def grants_of_many(
             tokens=Sum(
                 F("tokens_in") + F("tokens_out") + F("tokens_thought"), filter=Q(status="ok")
             ),
+            hkd=Sum("cost_hkd", filter=Q(status="ok")),
         )
     }
     out: dict[str, list[GrantUsage]] = {}
@@ -716,6 +814,11 @@ def grants_of_many(
                 reads_used=int(used.get("reads") or 0),
                 source=r["source"],
                 created_at=r["created_at"],
+                hkd_total=r["hkd_total"],
+                # to six places, as a read is kept (SQLite sums NUMERIC to long decimals)
+                hkd_used=Decimal(0)
+                if used.get("hkd") is None
+                else Decimal(used["hkd"]).quantize(READ_COST_PLACES),
             )
         )
     return out
@@ -759,6 +862,7 @@ def subscriptions_of_many(entity_ids: list[Any]) -> dict[str, Subscription]:
                 trial_end=r["trial_end"],
                 app_access_until=r["app_access_until"],
                 first_billed_at=r["first_billed_at"],
+                activated=r["payer_user_id"] is not None,
             )
         )
         if r["payer_user_id"] is not None:
@@ -901,51 +1005,90 @@ def give_grant(
     *,
     granted_by: str | None = None,
     note: str | None = None,
-    source: str = "manual",
 ) -> Any:
-    """Give ``entity_id`` an allowance (a top-up, or a size other than the default): the new
-    ``ai_grant`` id. Its tokens/reads add to whatever the company still has."""
+    """Give ``entity_id`` an allowance by hand: HKD credits (``credit``) or a top-up in tokens or
+    reads (``manual``), by ``spec`` (``parse_grant``'s). The new ``ai_grant`` id. It adds to
+    whatever the company still has."""
+    if spec.hkd is not None and (spec.tokens is not None or spec.reads is not None):
+        raise PolicyError("a grant is either hkd (credits) or tokens and reads, not both")
     expires = timezone.now() + timedelta(days=spec.days) if spec.days else None
     row = apps.get_model("minty_db", "AiGrant").objects.create(
         entity_id=entity_id,
         tokens_total=spec.tokens,
         reads_total=spec.reads,
+        hkd_total=spec.hkd,
         expires_at=expires,
-        source=source,
+        source=SOURCE_MANUAL if spec.hkd is None else SOURCE_CREDIT,
         granted_by=granted_by,
         note=note,
     )
     return row.id
 
 
-def _lock(entity_id: Any) -> None:
+def _lock(key: str) -> None:
+    """A Postgres advisory lock on ``key``, held to the end of the transaction."""
     if connection.vendor == "postgresql":
         with connection.cursor() as cur:
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"ai_read:{entity_id}"]
-            )
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [key])
+
+
+def user_rate(
+    read_times: list[datetime], limit: int | None, now: datetime
+) -> tuple[bool, datetime | None]:
+    """``(stopped, when the next read may start)`` for one person whose counted reads started at
+    ``read_times``: stopped once ``limit`` of them fall in the last ``USER_WINDOW``; the next may
+    start when the oldest of those leaves it. ``limit`` None = no cap. Pure."""
+    if limit is None:
+        return False, None
+    recent = sorted(t for t in read_times if t > now - USER_WINDOW)
+    if len(recent) < limit:
+        return False, None
+    return True, recent[len(recent) - limit] + USER_WINDOW
+
+
+def _user_reads(user_id: Any, now: datetime) -> list[datetime]:
+    """When this person's counted reads (answered, or in flight) of the last minute started - any
+    company, either reader (``idx_ai_read_user_created``)."""
+    return list(
+        apps.get_model("minty_db", "AiRead")
+        .objects.filter(user_id=user_id, created_at__gt=now - USER_WINDOW)
+        .filter(_counted(now))
+        .values_list("created_at", flat=True)
+    )
 
 
 def reserve(
     entity_id: Any, user_id: Any, module: str, policy: Policy
 ) -> tuple[uuid.UUID | None, Allowance]:
     """Hold one read for ``entity_id`` before the model is called: ``(read id, allowance after
-    it)``, or ``(None, allowance)`` when no grant has room or a rule is used up. The grants due now
-    (the AI trial, this period's) are given first. Serialised per company (a Postgres advisory
-    lock, held to the end of the transaction), across both services."""
+    it)``, or ``(None, allowance)`` when no grant has room or a rule is used up - or, with
+    ``allowance.rate_limited``, when ``user_id`` has started ``policy.user_reads_per_minute`` counted
+    reads in the last minute (the user, 2026-12-02: receipts and invoices together, every company;
+    ``resumes_at`` = when the next may start). The grant due now (the module trial's, or this
+    period's) is given first. Serialised per person, then per company (Postgres advisory locks, held
+    to the end of the transaction, always taken in that order), across both services."""
     if module not in MODULES:
         raise ValueError(f"unknown module {module!r}")
     read_model = apps.get_model("minty_db", "AiRead")
     grant_model = apps.get_model("minty_db", "AiGrant")
     with transaction.atomic():  # pyright: ignore[reportGeneralTypeIssues] - Django has no stubs
-        _lock(entity_id)
+        capped = user_id is not None and policy.user_reads_per_minute is not None
+        if capped:
+            _lock(f"ai_user:{user_id}")
+        _lock(f"ai_read:{entity_id}")
         now = timezone.now()
+        if capped:
+            stopped, resumes = user_rate(
+                _user_reads(user_id, now), policy.user_reads_per_minute, now
+            )
+            if stopped:
+                allowance = status(entity_id, policy)
+                return None, replace(allowance, rate_limited=True, resumes_at=resumes)
         plan = plan_grants(grants_of(entity_id, now), subscription_of(entity_id), policy, now)
         for due in plan.due:
             grant_model.objects.create(
                 entity_id=entity_id,
-                tokens_total=due.tokens,
-                reads_total=due.reads,
+                hkd_total=due.hkd,
                 expires_at=due.expires_at,
                 source=due.source,
                 granted_by=GRANTED_BY_POLICY,
@@ -964,9 +1107,18 @@ def reserve(
         return row.id, status(entity_id, policy)
 
 
-def finish(read_id: uuid.UUID, extraction: Any) -> None:
+def read_cost_hkd(cost_usd: Any, policy: Policy) -> Decimal | None:
+    """A read's USD ``estimated_cost`` in HKD at the policy's rate, to six places (half away
+    from zero); None when the cost is unknown."""
+    if cost_usd is None:
+        return None
+    return (Decimal(str(cost_usd)) * policy.hkd_per_usd).quantize(READ_COST_PLACES, ROUND_HALF_UP)
+
+
+def finish(read_id: uuid.UUID, extraction: Any, policy: Policy) -> None:
     """Record how a reserved read ended, from ``minty_shared.ai.Extraction``: ``ok`` when a model
-    answered (it then counts), else ``failed`` (it never does); tokens of every attempt."""
+    answered (it then counts), else ``failed`` (it never does); tokens of every attempt, and their
+    cost in USD and in HKD at ``policy``'s rate (what a grant is charged)."""
     audit = extraction.audit
     cost = audit.get("estimated_cost")
     apps.get_model("minty_db", "AiRead").objects.filter(id=read_id).update(
@@ -979,6 +1131,7 @@ def finish(read_id: uuid.UUID, extraction: Any) -> None:
         tokens_thought=int(audit.get("thought_tokens") or 0),
         tokens_cached=int(audit.get("cached_tokens") or 0),
         estimated_cost=None if cost is None else Decimal(str(cost)),
+        cost_hkd=read_cost_hkd(cost, policy),
         latency_ms=audit.get("latency_ms"),
         finished_at=timezone.now(),
     )
