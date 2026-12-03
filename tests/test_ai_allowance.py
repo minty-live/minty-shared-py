@@ -435,13 +435,66 @@ def test_an_activated_trial_hands_over_to_the_billing_periods_at_its_end():
     assert plan_grants([], sub, CYCLES, NOW).next_grant_at == started + timedelta(days=30)
 
 
-def test_the_trial_s_grant_is_given_once_and_two_trials_share_it():
+def test_only_the_first_module_s_trial_brings_it_and_it_ends_with_that_trial():
+    """The user, 2026-12-03: the trial allowance runs the FIRST module's 30-day trial; a second
+    module's trial (later) neither extends it nor brings another."""
     first, second = NOW - timedelta(days=10), NOW - timedelta(days=2)
     sub = Subscription(modules=(trialling(first), trialling(second)))
     plan = plan_grants([], sub, CYCLES, NOW)
-    assert [d.expires_at for d in plan.due] == [second + timedelta(days=30)]  # the later end
-    held = given(SOURCE_CYCLE, "20", second + timedelta(days=30), created=NOW - timedelta(days=5))
+    assert [d.expires_at for d in plan.due] == [first + timedelta(days=30)]  # the first's end
+    held = given(SOURCE_CYCLE, "20", first + timedelta(days=30), created=NOW - timedelta(days=5))
     assert plan_grants([held], sub, CYCLES, NOW).due == ()
+
+
+def test_a_later_module_s_trial_brings_nothing_more():
+    lapsed = ModuleTerm(
+        phase="expired", created_at=NOW - timedelta(days=90), trial_end=NOW - timedelta(days=60)
+    )
+    later = trialling(NOW - timedelta(days=3))
+    spent = given(SOURCE_CYCLE, "20", NOW - timedelta(days=60), created=NOW - timedelta(days=80))
+    sub = Subscription(modules=(lapsed, later))
+    assert plan_grants([spent], sub, CYCLES, NOW).due == ()
+    # even with nothing ever given: the first module's trial is over
+    assert plan_grants([], sub, CYCLES, NOW).due == ()
+
+
+def test_nothing_while_being_set_up_the_hkd_20_comes_with_the_first_trial():
+    """The user, 2026-12-03: the HKD 20 is given only once the trials are created (the end of
+    onboarding) - a company with no module row yet gets nothing."""
+    assert plan_grants([], Subscription(), CYCLES, NOW) == GrantPlan()
+    started = trialling(NOW - timedelta(minutes=5))
+    plan = plan_grants([], Subscription(modules=(started,)), CYCLES, NOW)
+    assert [(d.hkd, d.expires_at) for d in plan.due] == [(HKD20, started.trial_end)]
+
+
+def test_bought_straight_away_the_company_gets_its_period_s_hkd_from_its_first_charge():
+    charged = datetime(2026, 11, 3, 4, 0, tzinfo=UTC)  # 28 of the period's 30 days left
+    bought = paying(first_billed=charged)  # paid straight away, no trial
+    plan = plan_grants([], subscription(bought), CYCLES, at(11, 20))
+    assert [d.hkd for d in plan.due] == [Decimal("18.67")]
+
+
+def test_a_company_without_a_module_gets_nothing():
+    assert plan_grants([], Subscription(), CYCLES, NOW) == GrantPlan()
+
+
+def test_the_page_says_why_a_company_cannot_read():
+    from minty_shared.django.ai_allowance import grant_allowance
+
+    lapsed = Subscription(
+        modules=(
+            ModuleTerm(
+                phase="expired",
+                created_at=NOW - timedelta(days=40),
+                trial_end=NOW - timedelta(days=10),
+            ),
+        )
+    )
+    assert grant_allowance([], CYCLES, lapsed, NOW).why == "no_subscription"
+    spent = given(SOURCE_CYCLE, "20", NOW + timedelta(days=5), used="20")
+    trial = Subscription(modules=(trialling(NOW - timedelta(days=25)),))
+    assert grant_allowance([spent], CYCLES, trial, NOW).why == "used_up"
+    assert grant_allowance([], CYCLES, trial, NOW).why is None  # it can read
 
 
 def test_the_old_ai_trial_does_not_stand_in_for_the_hkd_20():
@@ -665,3 +718,12 @@ def test_the_policy_reads_the_speed_limit_and_refuses_nonsense():
 def test_a_speed_limited_read_says_so_on_its_allowance():
     allowance = summarise((), [], [grant(tokens=100)], NOW)
     assert allowance.as_dict()["rate_limited"] is False
+
+
+def test_the_start_allowance_ends_at_the_first_charge_when_that_comes_before_the_trial_end():
+    early = datetime(2026, 11, 3, 4, 0, tzinfo=UTC)
+    paid_early = ModuleTerm(
+        phase="cancelled", created_at=at(11, 1), trial_end=at(12, 1), first_billed_at=early
+    )
+    assert Subscription(modules=(paid_early,)).start_ends_at() == early
+    assert plan_grants([], Subscription(modules=(paid_early,)), CYCLES, at(11, 20)).due == ()

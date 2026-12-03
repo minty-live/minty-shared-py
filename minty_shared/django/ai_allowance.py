@@ -13,8 +13,10 @@ allowance settings. The allowance is in Hong Kong dollars and comes with the sub
 billed (the user, 2026-12-02; AI is no longer its own product - no separate AI trial):
 
 * ``cycle_hkd`` - one grant (``source='cycle'``, ``hkd_total``) for each stretch of the company's
-  subscription: its module TRIAL (one, from the earliest running trial to the latest trial end,
-  expiring then), then each BILLING PERIOD while it pays (the period from the payer's anchor,
+  subscription: its START (one per company, ever - the user, 2026-12-03: given when its trials are
+  created, i.e. its FIRST module's 30-day trial, and ending with that trial or its first charge,
+  whichever comes first; nothing while it is still being set up; a later module's trial or a
+  lapsed company gets nothing more), then each BILLING PERIOD while it pays (the period from the payer's anchor,
   ``minty_shared.periods``, billing's own arithmetic), expiring at the period's end, no rollover.
   A period's grant is prorated like billing (elapsed seconds, whole cents, half away from zero)
   from the company's first charge when that falls inside the period. A period grant only while
@@ -258,11 +260,16 @@ class Allowance:
     hkd_left: Decimal | None = None
     #: The person's own speed limit stopped this read (``reserve`` only; never the page's status).
     rate_limited: bool = False
+    #: Why it can't read (the page's word, the user 2026-12-03): ``"used_up"`` - it had an
+    #: allowance and used it; ``"no_subscription"`` - nothing comes with its subscription now (its
+    #: first trial ended unpaid, or it has none); None when it can read.
+    why: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "hkd_left": None if self.hkd_left is None else str(self.hkd_left),
             "rate_limited": self.rate_limited,
+            "why": self.why,
             "reads_used": self.reads_used,
             "reads_limit": self.reads_limit,
             "reads_left": self.reads_left,
@@ -314,6 +321,21 @@ class Subscription:
     anchor_at: datetime | None = None
     paid_through: datetime | None = None
     past_due_days: int = 0
+
+    @property
+    def first_module(self) -> ModuleTerm | None:
+        """The company's first module row - the one whose trial the start allowance runs to."""
+        return min(self.modules, key=lambda m: m.created_at) if self.modules else None
+
+    def start_ends_at(self) -> datetime | None:
+        """When the company's start allowance ends: its first module's trial end or its first
+        charge, whichever comes first (bought without a trial: the charge), else that row's start.
+        None = no module yet."""
+        first = self.first_module
+        if first is None:
+            return None
+        ends = [t for t in (first.trial_end, first.first_billed_at) if t is not None]
+        return min(ends) if ends else first.created_at
 
     def access_until(self, module: ModuleTerm) -> datetime | None:
         """When a paid module's access ends: subscription-api's ``access.access_end`` for the
@@ -379,9 +401,12 @@ def plan_grants(
       grant, expiring at its end. One per period - one created inside it (after the company's
       first charge) counts, ended early or not - prorated in whole cents from that first charge
       when it falls in the period.
-    * Not paying, a module ON ITS TRIAL: one grant, full size, from the earliest running trial's
-      start to the latest trial end (two modules' trials share it) - one created inside that
-      window counts. An activated trial (a payer set) hands over to the period grants at its end.
+    * Before paying, ONE START ALLOWANCE per company, ever (the user, 2026-12-03): full size, given
+      while its FIRST module's 30-day trial runs (created with the trials at the end of
+      onboarding) and ending with that trial or its first charge, whichever comes first. Nothing
+      before a module exists; a later module's trial, or a company whose first trial ended unpaid,
+      gets nothing more. Any 'cycle' grant made before the company's first charge is the start
+      allowance. An activated first trial (a payer set) hands over to the period grants at its end.
     """
     size = policy.cycle_hkd
     if not size:
@@ -392,6 +417,15 @@ def plan_grants(
             g.source == SOURCE_CYCLE and g.created_at is not None and start <= g.created_at < end
             for g in grants
         )
+
+    billed = subscription.first_billed_at
+    start_grants = [
+        g
+        for g in grants
+        if g.source == SOURCE_CYCLE
+        and (billed is None or (g.created_at is not None and g.created_at < billed))
+    ]
+    start_end = subscription.start_ends_at()
 
     until, renews = subscription.paid_access()
     if subscription.anchor_at is not None and until is not None and until > now:
@@ -406,13 +440,13 @@ def plan_grants(
             due = (DueGrant(SOURCE_CYCLE, Decimal(cents) * CENT, period.end),)
         return GrantPlan(due, period.end if renews or until > period.end else None)
 
-    trials = [m for m in subscription.modules if m.trialling(now)]
-    if not trials:
+    first = subscription.first_module
+    if first is None or start_end is None:
         return GrantPlan()
-    start = min(m.created_at for m in trials)
-    end = max(m.trial_end for m in trials if m.trial_end is not None)
-    due = () if given(start, end) else (DueGrant(SOURCE_CYCLE, size, end),)
-    return GrantPlan(due, end if any(m.activated for m in trials) else None)
+    hands_over = start_end if first.trialling(now) and first.activated else None
+    if start_grants or start_end <= now:
+        return GrantPlan((), hands_over)
+    return GrantPlan((DueGrant(SOURCE_CYCLE, size, start_end),), hands_over)
 
 
 # --------------------------------------------------------------------------- the policy
@@ -935,6 +969,20 @@ def with_due(
     return grants + [d.usage() for d in plan.due], plan
 
 
+def why_not(allowance: Allowance, subscription: Subscription, now: datetime) -> str | None:
+    """``Allowance.why``: None when it can read; ``no_subscription`` when nothing comes with its
+    subscription now - not paying, not on its first module's trial (still being set up, or that
+    trial ended unpaid) - and nothing is left; else ``used_up``."""
+    if not allowance.blocked:
+        return None
+    until, _ = subscription.paid_access()
+    start_end = subscription.start_ends_at()
+    standing = (subscription.anchor_at is not None and until is not None and until > now) or (
+        start_end is not None and start_end > now
+    )
+    return "used_up" if standing else "no_subscription"
+
+
 def grant_allowance(
     grants: list[GrantUsage],
     policy: Policy,
@@ -945,7 +993,8 @@ def grant_allowance(
     from ``grants_of_many`` and ``subscriptions_of_many``. A grant due but not given yet counts."""
     now = now or timezone.now()
     counted, plan = with_due(grants, policy, subscription, now)
-    return summarise((), [], counted, now, plan.next_grant_at)
+    allowance = summarise((), [], counted, now, plan.next_grant_at)
+    return replace(allowance, why=why_not(allowance, subscription, now))
 
 
 def status(entity_id: Any, policy: Policy) -> Allowance:
@@ -956,14 +1005,16 @@ def status(entity_id: Any, policy: Policy) -> Allowance:
     for rule in policy.rules:
         if rule.period_days not in by_period:
             by_period[rule.period_days] = _usage(entity_id, rule.period_days, now)
-    counted, plan = with_due(grants_of(entity_id, now), policy, subscription_of(entity_id), now)
-    return summarise(
+    subscription = subscription_of(entity_id)
+    counted, plan = with_due(grants_of(entity_id, now), policy, subscription, now)
+    allowance = summarise(
         policy.rules,
         [by_period[r.period_days] for r in policy.rules],
         counted,
         now,
         plan.next_grant_at,
     )
+    return replace(allowance, why=why_not(allowance, subscription, now))
 
 
 def reader_status(reader: str, entity_id: Any, user_id: Any = None) -> dict[str, Any]:
