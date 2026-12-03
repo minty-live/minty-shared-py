@@ -21,13 +21,10 @@ from minty_shared.django.ai_allowance import (
     ModuleTerm,
     Policy,
     PolicyError,
-    Rule,
-    RuleUsage,
     Subscription,
     charge_order,
     parse_grant,
     parse_policy,
-    parse_rules,
     plan_grants,
     read_cost_hkd,
     summarise,
@@ -58,34 +55,6 @@ def grant(tokens=None, reads=None, *, used_tokens=0, used_reads=0, expires=None,
 # --- parsing ---------------------------------------------------------------------------------
 
 
-def test_the_three_controls_combine_in_one_rule_or_several():
-    assert parse_rules(
-        [{"reads": 10, "tokens": 3000, "period_days": 1}, {"reads": 100, "period_days": 30}]
-    ) == (Rule(10, 3000, 1), Rule(100, None, 30))
-
-
-def test_no_rules_is_no_extra_cap():
-    assert parse_rules([]) == ()
-
-
-@pytest.mark.parametrize(
-    "raw, says",
-    [
-        ({"reads": 10}, "must be a list"),
-        (["reads"], "must be an object"),
-        ([{"reads": 10, "per": "day"}], "unknown keys"),
-        ([{"period_days": 30}], "limits nothing"),
-        ([{"reads": -1}], "at least 0"),
-        ([{"reads": "10"}], "whole number"),
-        ([{"reads": True}], "whole number"),
-        ([{"reads": 10, "period_days": 0}], "period_days must be"),
-    ],
-)
-def test_a_rule_that_cannot_be_used_is_refused_with_its_reason(raw, says):
-    with pytest.raises(PolicyError, match=says):
-        parse_rules(raw)
-
-
 def test_a_top_up_parses_and_none_means_no_grant():
     assert parse_grant({"tokens": 10000}) == GrantSpec(tokens=10000)
     assert parse_grant({"tokens": 50000, "reads": 10, "days": 30}) == GrantSpec(50000, 10, 30)
@@ -109,24 +78,24 @@ def test_a_grant_that_cannot_be_used_is_refused_with_its_reason(raw, says):
 
 def test_the_models_are_primary_then_backup():
     policy = parse_policy(
-        "gemini-3.5-flash-lite", " gemini-3.5-flash ", [], None, PRICES, hkd_per_usd=RATE
+        "gemini-3.5-flash-lite", " gemini-3.5-flash ", None, PRICES, hkd_per_usd=RATE
     )
     assert policy.models == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-    assert parse_policy("gemini-3.5-flash", "", [], None, PRICES, hkd_per_usd=RATE).models == [
+    assert parse_policy("gemini-3.5-flash", "", None, PRICES, hkd_per_usd=RATE).models == [
         "gemini-3.5-flash"
     ]
 
 
 def test_a_policy_without_a_primary_model_is_refused():
     with pytest.raises(PolicyError, match="primary_model"):
-        parse_policy("  ", None, [], hkd_per_usd=RATE)
+        parse_policy("  ", None, hkd_per_usd=RATE)
 
 
 # --- each model's price (the user, 2026-11-24: ai_policy.model_prices) -------------------------
 
 
 def test_every_reader_carries_each_model_s_price():
-    reader = parse_policy("gemini-3.5-flash-lite", None, [], None, PRICES, hkd_per_usd=RATE).reader(
+    reader = parse_policy("gemini-3.5-flash-lite", None, None, PRICES, hkd_per_usd=RATE).reader(
         READER_RECEIPT
     )
     assert reader.prices["gemini-3.5-flash-lite"] == ai.ModelPrice(0.30, 2.50, 0.03)
@@ -157,7 +126,7 @@ def test_every_reader_carries_each_model_s_price():
 )
 def test_a_policy_whose_cost_cannot_be_worked_out_is_refused(primary, backup, prices, says):
     with pytest.raises(PolicyError, match=says):
-        parse_policy(primary, backup, [], None, prices, hkd_per_usd=RATE)
+        parse_policy(primary, backup, None, prices, hkd_per_usd=RATE)
 
 
 # --- the readers' settings (owner, 2026-11-20: ai_policy, not the environment) ----------------
@@ -172,7 +141,7 @@ def test_each_reader_gets_its_own_switch_and_the_shared_settings():
         "thinking_level": "medium",
         "max_file_mb": 8,
     }
-    policy = parse_policy("gemini-3.5-flash", None, [], settings, PRICES, hkd_per_usd=RATE)
+    policy = parse_policy("gemini-3.5-flash", None, settings, PRICES, hkd_per_usd=RATE)
     receipt, invoice = policy.reader(READER_RECEIPT), policy.reader(READER_INVOICE)
     assert receipt.enabled is True and invoice.enabled is False
     assert (receipt.label, invoice.label) == ("receipt_ai", "invoice_ai")
@@ -182,7 +151,7 @@ def test_each_reader_gets_its_own_switch_and_the_shared_settings():
 
 
 def test_a_reader_ships_dark_and_keeps_the_columns_defaults():
-    reader = parse_policy("gemini-3.5-flash", None, [], None, PRICES, hkd_per_usd=RATE).reader(
+    reader = parse_policy("gemini-3.5-flash", None, None, PRICES, hkd_per_usd=RATE).reader(
         READER_INVOICE
     )
     assert reader.enabled is False
@@ -196,7 +165,7 @@ def test_a_reader_ships_dark_and_keeps_the_columns_defaults():
 
 def test_an_unknown_reader_is_refused():
     with pytest.raises(ValueError, match="unknown reader"):
-        parse_policy("gemini-3.5-flash", None, [], None, PRICES, hkd_per_usd=RATE).reader("sales")
+        parse_policy("gemini-3.5-flash", None, None, PRICES, hkd_per_usd=RATE).reader("sales")
 
 
 @pytest.mark.parametrize(
@@ -216,7 +185,7 @@ def test_an_unknown_reader_is_refused():
 )
 def test_a_setting_out_of_its_range_is_refused_with_its_reason(raw, says):
     with pytest.raises(PolicyError, match=says):
-        parse_policy("gemini-3.5-flash", None, [], raw, PRICES, hkd_per_usd=RATE)
+        parse_policy("gemini-3.5-flash", None, raw, PRICES, hkd_per_usd=RATE)
 
 
 @pytest.mark.parametrize("on, expected", [(True, True), (False, False)])
@@ -224,11 +193,11 @@ def test_the_page_s_reader_follows_the_reader_s_switch(monkeypatch, on, expected
     from minty_shared.django import ai_allowance
 
     policy = parse_policy(
-        "gemini-3.5-flash", None, [], {"receipt_reader_on": on}, PRICES, hkd_per_usd=RATE
+        "gemini-3.5-flash", None, {"receipt_reader_on": on}, PRICES, hkd_per_usd=RATE
     )
     monkeypatch.setattr(ai_allowance, "load_policy", lambda: policy)
     monkeypatch.setattr(
-        ai_allowance, "status", lambda entity_id, p: summarise((), [], [grant(tokens=100)], NOW)
+        ai_allowance, "status", lambda entity_id, p: summarise([grant(tokens=100)], NOW)
     )
     status = ai_allowance.reader_status(READER_RECEIPT, "ent-1")
     assert status["enabled"] is expected
@@ -241,11 +210,11 @@ def test_the_page_s_reader_says_when_this_person_first_read(monkeypatch):
     from minty_shared.django import ai_allowance
 
     policy = parse_policy(
-        "gemini-3.5-flash", None, [], {"receipt_reader_on": True}, PRICES, hkd_per_usd=RATE
+        "gemini-3.5-flash", None, {"receipt_reader_on": True}, PRICES, hkd_per_usd=RATE
     )
     monkeypatch.setattr(ai_allowance, "load_policy", lambda: policy)
     monkeypatch.setattr(
-        ai_allowance, "status", lambda entity_id, p: summarise((), [], [grant(tokens=100)], NOW)
+        ai_allowance, "status", lambda entity_id, p: summarise([grant(tokens=100)], NOW)
     )
     asked = []
     monkeypatch.setattr(
@@ -276,98 +245,62 @@ def test_no_usable_policy_means_no_reader(monkeypatch):
 
 
 def test_a_fresh_grant_is_all_left():
-    allowance = summarise((), [], [grant(tokens=10000)], NOW)
+    allowance = summarise([grant(tokens=10000)], NOW)
     assert (allowance.percent_left, allowance.blocked) == (100, False)
     assert allowance.reads_left is None  # nothing counts reads
 
 
 def test_the_percent_left_is_of_the_tokens():
-    allowance = summarise((), [], [grant(tokens=10000, used_tokens=4482)], NOW)
+    allowance = summarise([grant(tokens=10000, used_tokens=4482)], NOW)
     assert allowance.percent_left == 56 and not allowance.blocked
 
 
 def test_anything_left_never_reads_zero_percent():
-    assert summarise((), [], [grant(tokens=10000, used_tokens=9990)], NOW).percent_left == 1
+    assert summarise([grant(tokens=10000, used_tokens=9990)], NOW).percent_left == 1
 
 
 def test_a_used_up_grant_stops_reading_for_good():
-    allowance = summarise((), [], [grant(tokens=10000, used_tokens=10450)], NOW)
+    allowance = summarise([grant(tokens=10000, used_tokens=10450)], NOW)
     assert allowance.blocked and allowance.percent_left == 0 and allowance.resumes_at is None
 
 
 def test_a_top_up_adds_to_what_is_left():
     used_up = grant(tokens=10000, used_tokens=10450, gid="first")
     top_up = grant(tokens=40000, gid="second")
-    allowance = summarise((), [], [used_up, top_up], NOW)
+    allowance = summarise([used_up, top_up], NOW)
     assert not allowance.blocked and allowance.percent_left == 100  # the spent grant is not counted
 
 
 def test_an_expired_grant_no_longer_counts():
     expired = grant(tokens=10000, expires=NOW - timedelta(seconds=1))
-    assert summarise((), [], [expired], NOW).blocked
+    assert summarise([expired], NOW).blocked
     later = grant(tokens=10000, expires=NOW + timedelta(days=1))
-    assert not summarise((), [], [later], NOW).blocked
+    assert not summarise([later], NOW).blocked
 
 
 def test_no_grant_and_no_default_cannot_read():
-    allowance = summarise((), [], [], NOW)
+    allowance = summarise([], NOW)
     assert allowance.blocked and allowance.percent_left == 0
 
 
 def test_a_reads_only_grant_counts_reads():
-    allowance = summarise((), [], [grant(reads=10, used_reads=3)], NOW)
+    allowance = summarise([grant(reads=10, used_reads=3)], NOW)
     assert (allowance.percent_left, allowance.reads_left, allowance.reads_limit) == (70, 7, 10)
 
 
 def test_a_grant_with_both_caps_stops_at_the_first_used_up():
     both = grant(tokens=50000, reads=10, used_tokens=20000, used_reads=10)
-    allowance = summarise((), [], [both], NOW)
+    allowance = summarise([both], NOW)
     assert allowance.blocked and allowance.percent_left == 0
 
 
 # --- the extra caps over every company -------------------------------------------------------
 
 
-def test_a_daily_cap_pauses_reading_until_the_window_moves():
-    rule = Rule(reads=10, tokens=3000, period_days=1)
-    oldest = NOW - timedelta(hours=5)
-    allowance = summarise(
-        (rule,), [RuleUsage(reads=1, tokens=5300, oldest=oldest)], [grant(tokens=50000)], NOW
-    )
-    assert allowance.blocked and allowance.reads_left == 9
-    assert allowance.resumes_at == oldest + timedelta(days=1)
-    assert allowance.percent_left == 100  # the grant itself is untouched here
-
-
-def test_a_used_up_grant_has_no_resume_time_whatever_the_caps():
-    rule = Rule(reads=1, period_days=1)
-    allowance = summarise(
-        (rule,),
-        [RuleUsage(reads=1, oldest=NOW)],
-        [grant(tokens=10000, used_tokens=12000)],
-        NOW,
-    )
-    assert allowance.blocked and allowance.resumes_at is None
-
-
-def test_the_tightest_reads_cap_is_the_one_shown():
-    rules = (Rule(reads=10, period_days=1), Rule(reads=100, period_days=30))
-    usage = [RuleUsage(reads=2), RuleUsage(reads=95)]
-    allowance = summarise(rules, usage, [grant(tokens=10000)], NOW)
-    assert (allowance.reads_left, allowance.reads_limit) == (5, 100) and not allowance.blocked
-
-
-def test_the_page_gets_iso_times_and_the_percent():
-    rule = Rule(reads=1, period_days=1)
-    allowance = summarise((rule,), [RuleUsage(reads=1, oldest=NOW)], [grant(tokens=100)], NOW)
-    shown = allowance.as_dict()
-    assert shown["resumes_at"] == "2026-11-19T09:00:00+00:00" and shown["percent_left"] == 100
-
-
 # --- HKD 20 with the subscription: its module trial, then each billing period (the user, 2026-12-02)
 
 HKD20 = Decimal("20.00")
-CYCLES = Policy("gemini-3.5-flash-lite", None, (), cycle_hkd=HKD20)
+CYCLES = Policy("gemini-3.5-flash-lite", None, cycle_hkd=HKD20)
 ANCHOR = datetime(2026, 10, 1, 4, 0, tzinfo=UTC)  # periods run from the 1st, 04:00 UTC
 PERIOD_END = datetime(2026, 12, 1, 4, 0, tzinfo=UTC)  # the period 1 Nov - 1 Dec
 
@@ -583,43 +516,31 @@ def test_a_paid_cancellation_keeps_grants_until_its_access_ends():
 
 
 def test_no_cycle_hkd_means_no_grants():
-    off = Policy("gemini-3.5-flash-lite", None, ())
+    off = Policy("gemini-3.5-flash-lite", None)
     assert plan_grants([], subscription(paying()), off, at(11, 20)) == GrantPlan()
     assert plan_grants([], Subscription(modules=(trialling(NOW),)), off, NOW) == GrantPlan()
 
 
 def test_a_used_up_period_grant_resumes_at_the_next_period():
     spent = given(SOURCE_CYCLE, "20", NOW + timedelta(days=12), used="20.004")
-    allowance = summarise((), [], [spent], NOW, next_grant_at=NOW + timedelta(days=12))
+    allowance = summarise([spent], NOW, next_grant_at=NOW + timedelta(days=12))
     assert allowance.blocked and allowance.resumes_at == NOW + timedelta(days=12)
-    assert summarise((), [], [spent], NOW).resumes_at is None  # nothing follows: used up for good
+    assert summarise([spent], NOW).resumes_at is None  # nothing follows: used up for good
 
 
 def test_hkd_left_and_the_percent_are_of_the_hkd_grants():
     period = given(SOURCE_CYCLE, "20", NOW + timedelta(days=12), used="15", gid="period")
     credit = given(SOURCE_CREDIT, "5", None, gid="credit")
-    allowance = summarise((), [], [period, credit], NOW)
+    allowance = summarise([period, credit], NOW)
     assert allowance.hkd_left == Decimal("10") and allowance.percent_left == 40
     assert allowance.as_dict()["hkd_left"] == "10"
-    assert summarise((), [], [grant(tokens=100)], NOW).hkd_left is None
+    assert summarise([grant(tokens=100)], NOW).hkd_left is None
 
 
 def test_a_grant_with_any_hkd_left_still_has_room():
     nearly = given(SOURCE_CYCLE, "20", None, used="19.999999")
-    assert nearly.has_room(NOW) and not summarise((), [], [nearly], NOW).blocked
-    assert summarise((), [], [nearly], NOW).percent_left == 1  # anything left never reads 0%
-
-
-def test_a_resume_time_waits_for_the_rules_too():
-    rule = Rule(reads=1, period_days=1)
-    allowance = summarise(
-        (rule,),
-        [RuleUsage(reads=1, oldest=NOW)],
-        [given(SOURCE_CYCLE, "20", None, used="20")],
-        NOW,
-        next_grant_at=NOW + timedelta(hours=2),
-    )
-    assert allowance.resumes_at == NOW + timedelta(days=1)  # the later of the two
+    assert nearly.has_room(NOW) and not summarise([nearly], NOW).blocked
+    assert summarise([nearly], NOW).percent_left == 1  # anything left never reads 0%
 
 
 def test_the_grant_expiring_soonest_is_charged_first_and_credits_last():
@@ -638,23 +559,23 @@ def test_the_grant_expiring_soonest_is_charged_first_and_credits_last():
 def test_a_read_s_cost_is_charged_in_hkd_at_the_policy_s_rate():
     assert read_cost_hkd(0.001, CYCLES) == Decimal("0.007846")  # 0.001 x 7.8455, half up
     assert read_cost_hkd(None, CYCLES) is None
-    dearer = Policy("gemini-3.5-flash-lite", None, (), hkd_per_usd=Decimal("8"))
+    dearer = Policy("gemini-3.5-flash-lite", None, hkd_per_usd=Decimal("8"))
     assert read_cost_hkd(Decimal("0.0025"), dearer) == Decimal("0.020000")
 
 
 def test_the_policy_reads_cycle_hkd_and_the_rate_and_refuses_nonsense():
-    policy = parse_policy("gemini-3.5-flash-lite", None, [], None, PRICES, 20, hkd_per_usd="7.8455")
+    policy = parse_policy("gemini-3.5-flash-lite", None, None, PRICES, 20, hkd_per_usd="7.8455")
     assert policy.cycle_hkd == HKD20 and policy.hkd_per_usd == Decimal("7.8455")
     assert (
-        parse_policy("gemini-3.5-flash-lite", None, [], None, PRICES, hkd_per_usd=RATE).cycle_hkd
+        parse_policy("gemini-3.5-flash-lite", None, None, PRICES, hkd_per_usd=RATE).cycle_hkd
         is None
     )
     for size in (0, -1, "20.001", True, "abc"):
         with pytest.raises(PolicyError, match="cycle_hkd"):
-            parse_policy("gemini-3.5-flash-lite", None, [], None, PRICES, size, hkd_per_usd=RATE)
+            parse_policy("gemini-3.5-flash-lite", None, None, PRICES, size, hkd_per_usd=RATE)
     for rate in (0, None, "x", False):
         with pytest.raises(PolicyError, match="hkd_per_usd"):
-            parse_policy("gemini-3.5-flash-lite", None, [], None, PRICES, hkd_per_usd=rate)
+            parse_policy("gemini-3.5-flash-lite", None, None, PRICES, hkd_per_usd=rate)
 
 
 def test_credits_are_hkd_alone_to_the_cent():
@@ -693,12 +614,12 @@ def test_reads_older_than_a_minute_do_not_count_and_none_is_no_cap():
 
 def test_the_policy_reads_the_speed_limit_and_refuses_nonsense():
     policy = parse_policy(
-        "gemini-3.5-flash-lite", None, [], None, PRICES, hkd_per_usd=RATE, user_reads_per_minute=10
+        "gemini-3.5-flash-lite", None, None, PRICES, hkd_per_usd=RATE, user_reads_per_minute=10
     )
     assert policy.user_reads_per_minute == 10
     assert (
         parse_policy(
-            "gemini-3.5-flash-lite", None, [], None, PRICES, hkd_per_usd=RATE
+            "gemini-3.5-flash-lite", None, None, PRICES, hkd_per_usd=RATE
         ).user_reads_per_minute
         is None
     )
@@ -707,7 +628,6 @@ def test_the_policy_reads_the_speed_limit_and_refuses_nonsense():
             parse_policy(
                 "gemini-3.5-flash-lite",
                 None,
-                [],
                 None,
                 PRICES,
                 hkd_per_usd=RATE,
@@ -716,7 +636,7 @@ def test_the_policy_reads_the_speed_limit_and_refuses_nonsense():
 
 
 def test_a_speed_limited_read_says_so_on_its_allowance():
-    allowance = summarise((), [], [grant(tokens=100)], NOW)
+    allowance = summarise([grant(tokens=100)], NOW)
     assert allowance.as_dict()["rate_limited"] is False
 
 
