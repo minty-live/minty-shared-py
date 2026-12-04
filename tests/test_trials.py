@@ -47,7 +47,9 @@ def test_a_cancelled_trial_past_its_end_has_lapsed_even_with_a_payer():
 
 
 def test_a_cancelled_paid_module_is_not_a_trial():
-    assert not trial_lapsed([row(phase="scheduled_cancel", first_billed_at=PAST)], "PETTY_CASH", NOW)
+    assert not trial_lapsed(
+        [row(phase="scheduled_cancel", first_billed_at=PAST)], "PETTY_CASH", NOW
+    )
 
 
 def test_paid_phases_and_missing_rows_never_lapse():
