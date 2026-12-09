@@ -136,7 +136,7 @@ def validate_timezone(name: str | None) -> str:
     cleaned = (name or "").strip()
     if not cleaned:
         raise ValueError(
-            "The time zone is still empty. Choose your company's time zone to continue."
+            "The time zone is still empty. Choose your entity's time zone to continue."
         )
     if len(cleaned) > MAX_TIMEZONE_LENGTH:
         raise ValueError(

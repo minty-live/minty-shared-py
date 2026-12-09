@@ -63,7 +63,9 @@ def test_iso():
 
 def test_validate_timezone():
     assert mtime.validate_timezone(" Asia/Tokyo ") == "Asia/Tokyo"
-    with pytest.raises(ValueError, match="still empty"):
+    with pytest.raises(
+        ValueError, match="still empty. Choose your entity's time zone to continue."
+    ):
         mtime.validate_timezone("")
     with pytest.raises(ValueError, match="too long"):
         mtime.validate_timezone("A" * 31)
