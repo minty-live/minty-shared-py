@@ -6,7 +6,10 @@ under the content type it is given. Since 2026-11-26 (the user) a photo is compr
 gets here - ``minty_shared.images.for_storage`` - and documents arrive as uploaded (it replaced
 the owner's 2026-11-04 "stored exactly as uploaded").
 
-* ``make_client`` - the boto3 S3 client, built the same way everywhere (s3v4 signatures).
+* ``make_client`` - the boto3 S3 client, built the same way everywhere (s3v4 signatures; v0.35:
+  5 s to connect, 20 s for an answer, no hidden botocore retries, so put_file's three tries end
+  within 78 s - inside the services' 120 s worker limit, where botocore's 60 s defaults let one
+  stalled send outlive the worker: a payment request was submitted without its file, 2026-12-10).
 * ``put_file`` - one object, retried twice (1 s, 2 s); a final failure raises ``StorageError``.
 
 The client is passed in, never read from settings, so this module needs no framework and each
@@ -26,6 +29,8 @@ from botocore.config import Config
 logger = logging.getLogger("minty-shared.storage")
 
 DEFAULT_RETRIES = 2
+CONNECT_TIMEOUT = 5
+READ_TIMEOUT = 20
 
 
 class StorageError(Exception):
@@ -40,7 +45,12 @@ def make_client(*, key: str, secret: str, region: str, endpoint_url: str | None)
         aws_secret_access_key=secret,
         region_name=region,
         endpoint_url=endpoint_url or None,
-        config=Config(signature_version="s3v4"),
+        config=Config(
+            signature_version="s3v4",
+            connect_timeout=CONNECT_TIMEOUT,
+            read_timeout=READ_TIMEOUT,
+            retries={"total_max_attempts": 1},
+        ),
     )
 
 
