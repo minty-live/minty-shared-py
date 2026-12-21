@@ -63,7 +63,9 @@ def test_make_client_signs_s3v4_and_blank_endpoint_is_none():
 def test_make_client_gives_up_inside_a_web_request():
     # A stalled B2 send must fail (and be retried by put_file) well inside the services' 120 s
     # worker limit: botocore's own 60 s waits and hidden retries let one stall outlive it.
-    config = storage.make_client(key="K", secret="S", region="us-east-005", endpoint_url="").meta.config
+    config = storage.make_client(
+        key="K", secret="S", region="us-east-005", endpoint_url=""
+    ).meta.config
     assert config.connect_timeout == storage.CONNECT_TIMEOUT == 5
     assert config.read_timeout == storage.READ_TIMEOUT == 20
     assert config.retries["total_max_attempts"] == 1
