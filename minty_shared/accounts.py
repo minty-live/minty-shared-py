@@ -30,23 +30,26 @@ XERO_TYPE: dict[str, str] = {
     "depreciation": "DEPRECIATN",
 }
 
-#: Where a type's codes start when the company has none of that type yet (Xero's demo chart).
+#: Where a type's codes start when the company has none of that type yet. The types in Minty's
+#: chart (the accounting team's, 14 Dec 2026) start one past the chart's last code of the type, so a
+#: later Auto Fill never meets a code the person took (2026-12-21; 6913 is the owner's number); the
+#: others keep Xero's demo chart.
 CODE_START: dict[str, int] = {
-    "bank": 90,
+    "bank": 1022,
     "current": 600,
     "fixed": 700,
     "inventory": 630,
     "noncurrent": 700,
     "prepayment": 620,
-    "current_liability": 800,
+    "current_liability": 2101,
     "liability": 800,
     "term_liability": 900,
-    "equity": 960,
-    "sales": 200,
+    "equity": 3003,
+    "sales": 4023,
     "revenue": 200,
     "other_income": 260,
-    "direct_costs": 300,
-    "expense": 400,
+    "direct_costs": 5002,
+    "expense": 6913,
     "overheads": 400,
     "depreciation": 416,
 }
@@ -82,12 +85,23 @@ def _number(code: str | None) -> int | None:
     return int(code) if code and code.isdigit() else None
 
 
+def _catch_all(number: int) -> bool:
+    """A block's catch-all code: one ending 998 or 999 (Minty's chart: 6998 Cash over/shortage,
+    6999 Other Expense). It sits at the end on purpose, so it never sets the next code."""
+    return number % 1000 >= 998
+
+
 def next_code(rows: Iterable[tuple[str | None, str | None]], account_type: str) -> str:
     """The next free code for a type, from the company's active (code, type) rows: one past the
-    type's highest number, else where the type starts, moved on past any code already used."""
+    type's highest number (catch-alls left out: owner, 2026-12-21, 6913 after 6912 not 7000 after
+    6999), else where the type starts, moved on past any code already used."""
     rows = list(rows)
     taken = {c for c, _ in rows if c}
-    numbers = [n for c, t in rows if t == account_type and (n := _number(c)) is not None]
+    numbers = [
+        n
+        for c, t in rows
+        if t == account_type and (n := _number(c)) is not None and not _catch_all(n)
+    ]
     number = max(numbers) + 1 if numbers else CODE_START.get(account_type, 100)
     while f"{number:03d}" in taken:
         number += 1
