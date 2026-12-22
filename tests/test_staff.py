@@ -84,3 +84,47 @@ def test_the_query_matches_each_address_of_each_domain():
     assert ("user__xero_email__iendswith", "@oliveandvinehk.com") in lookups
     assert len(lookups) == 6 and q.connector == "OR"
     assert {c[0] for c in staff_q(fields=("email",)).children} == {"email__iendswith"}
+
+
+# --- the entity's subscriber is shown (the owner, 2026-12-22) ----------------------------------
+SUBSCRIBER_ID = "5b0c6a3e-0000-0000-0000-00000000000a"
+TEAM_SUBSCRIBER = SimpleNamespace(
+    id=SUBSCRIBER_ID, email="sam@dailyminty.com", username="sam@dailyminty.com", xero_email=None
+)
+
+
+def test_a_team_member_holding_the_subscription_is_shown_to_that_entity():
+    assert not hides(CUSTOMER, TEAM_SUBSCRIBER, subscriber=SUBSCRIBER_ID)
+    assert not hides(None, TEAM_SUBSCRIBER, subscriber=SUBSCRIBER_ID)
+    assert shown_person(
+        CUSTOMER, TEAM_SUBSCRIBER, "Sam Lee", "sam@dailyminty.com", subscriber=SUBSCRIBER_ID
+    ) == ("Sam Lee", "sam@dailyminty.com")
+
+
+def test_only_the_subscriber_is_shown_and_only_while_subscriber():
+    assert hides(CUSTOMER, TEAM_SUBSCRIBER, subscriber="another-id")
+    assert hides(CUSTOMER, TEAM_SUBSCRIBER, subscriber=None)
+    assert hides(CUSTOMER, TEAM_SUBSCRIBER, subscriber="")
+    assert hides(CUSTOMER, TEAM, subscriber=SUBSCRIBER_ID)  # TEAM has no id: never the subscriber
+    assert hides(CUSTOMER, {**vars(TEAM_SUBSCRIBER), "id": "other"}, subscriber=SUBSCRIBER_ID)
+
+
+def test_the_subscriber_is_matched_by_id_as_text():
+    import uuid
+
+    assert not hides(CUSTOMER, TEAM_SUBSCRIBER, subscriber=uuid.UUID(SUBSCRIBER_ID))
+    assert not hides(
+        CUSTOMER,
+        {**vars(TEAM_SUBSCRIBER), "id": uuid.UUID(SUBSCRIBER_ID)},
+        subscriber=SUBSCRIBER_ID,
+    )
+
+
+def test_the_hidden_query_keeps_the_subscriber():
+    pytest.importorskip("django")
+    from minty_shared.django.staff import hidden_q, staff_q
+
+    assert str(hidden_q("user__")) == str(staff_q("user__"))
+    q = hidden_q("user__", subscriber=SUBSCRIBER_ID)
+    assert q.connector == "AND" and ("user__id", SUBSCRIBER_ID) in q.children[-1].children
+    assert q.children[-1].negated

@@ -23,3 +23,13 @@ def staff_q(prefix: str = "", fields: tuple[str, ...] = ADDRESS_FIELDS) -> Q:
             for domain in STAFF_DOMAINS
         ),
     )
+
+
+def hidden_q(prefix: str = "", *, subscriber: object = None) -> Q:
+    """The rows a customer must not see: the team (``staff_q``), except the entity's subscriber
+    (``subscriber``, its ``entities.subscriber_user_id``), who is shown (the owner, 2026-12-22).
+    ``prefix`` leads to the user (``"user__"``); the subscriber is matched on its id."""
+    q = staff_q(prefix)
+    if subscriber is None or str(subscriber) == "":
+        return q
+    return Q(q, ~Q((f"{prefix}id" if prefix else "id", subscriber)))
