@@ -16,19 +16,31 @@ from minty_shared import config
     [
         ("development", "development"),
         (" Development ", "development"),
+        ("staging", "staging"),
+        (" STAGING ", "staging"),
         ("production", "production"),
-        ("staging", "production"),
         ("", "production"),
         (None, "production"),
     ],
 )
-def test_app_env_is_development_only_when_it_says_so(monkeypatch, raw, expected):
+def test_app_env_is_one_of_three(monkeypatch, raw, expected):
+    """The user, 2026-12-22: development = local only, staging = every hosted service that is not
+    production, production; unset is production."""
     if raw is None:
         monkeypatch.delenv("APP_ENV", raising=False)
     else:
         monkeypatch.setenv("APP_ENV", raw)
     assert config.app_env() == expected
     assert config.is_development() is (expected == "development")
+
+
+@pytest.mark.parametrize("raw", ["dev", "prod", "stage", "test", "local"])
+def test_app_env_refuses_anything_else(monkeypatch, raw):
+    monkeypatch.setenv("APP_ENV", raw)
+    with pytest.raises(ValueError, match="APP_ENV"):
+        config.app_env()
+    with pytest.raises(ValueError, match="APP_ENV"):
+        config.is_development()
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "TRUE", " yes ", "on"])

@@ -5,7 +5,9 @@ harnesses call them before any framework is loaded. Every refusal is a ``ValueEr
 ``RuntimeError`` for missing required config); a Django settings module turns it into
 ``ImproperlyConfigured`` simply by letting it propagate at import, which refuses to boot.
 
-* ``APP_ENV`` - ``development`` only when it says exactly that; anything else is production.
+* ``APP_ENV`` - ``development`` (local only), ``staging`` (every hosted service that is not
+  production) or ``production``; unset or blank is production, anything else refuses to boot
+  (the user, 2026-12-22).
 * ``DATABASE_URL`` - ``postgresql://user:pass@host:5432/db?schema=pettycashv3[&sslmode=...]``.
   ``?schema=`` is popped (default ``pettycashv3``) and must be a plain identifier, because it is
   spliced into SQL (``search_path``). A blank value counts as unset.
@@ -41,13 +43,22 @@ _PREVIEW_SUFFIX = r"\.dailyminty\.com$"
 # --------------------------------------------------------------------------- APP_ENV, flags
 
 
+APP_ENVS = ("development", "staging", "production")
+
+
 def app_env() -> str:
-    """``development`` only when ``APP_ENV`` says exactly that; otherwise ``production``."""
+    """``development``, ``staging`` or ``production`` (any case, padded); unset or blank is
+    ``production``. Any other value is a ``ValueError``: a typo must never pass for an environment."""
     raw = (os.environ.get("APP_ENV") or "").strip().lower()
-    return "development" if raw == "development" else "production"
+    if not raw:
+        return "production"
+    if raw not in APP_ENVS:
+        raise ValueError(f"APP_ENV must be one of {', '.join(APP_ENVS)}, not {raw!r}.")
+    return raw
 
 
 def is_development() -> bool:
+    """Local only: Django's DEBUG and every development-only feature. Staging is not development."""
     return app_env() == "development"
 
 

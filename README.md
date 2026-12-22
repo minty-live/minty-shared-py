@@ -8,7 +8,7 @@ the planned `minty-db` package.
 | Module | Needs | What |
 |---|---|---|
 | `minty_shared.logctx`, `minty_shared.log` | stdlib | the one log line, its trace/user/entity/step context, loguru's call shape over `logging` |
-| `minty_shared.config` | stdlib | `APP_ENV`, flags, the `SECRET_KEY` placeholder refusal, `DATABASE_URL` (identifier-only `?schema=`), `S3_URL`, `SMTP_URL`, `PREVIEW_ORIGIN_REGEX`, and Django's `DATABASES`/`EMAIL_*` shapes |
+| `minty_shared.config` | stdlib | `APP_ENV` (v0.39: `app_env()` is `development` (local only), `staging` (hosted, not production) or `production` (also unset); anything else is a ValueError), flags, the `SECRET_KEY` placeholder refusal, `DATABASE_URL` (identifier-only `?schema=`), `S3_URL`, `SMTP_URL`, `PREVIEW_ORIGIN_REGEX`, and Django's `DATABASES`/`EMAIL_*` shapes |
 | `minty_shared.money` | stdlib | `HKD 1,234.50`: the code, a non-breaking space, the currency's places; `format_price` drops a whole `.00`; no currency says so |
 | `minty_shared.time` | stdlib + `tzdata` | `DEFAULT_ENTITY_TIMEZONE`, a stored instant on a company's calendar, `validate_timezone`, `COUNTRY_TIMEZONES` + `country_timezone` (a company's zone from its country; tracker keeps the same map) |
 | `minty_shared.policy` | stdlib | (v0.5; v0.6 exempts admin) the roles and permissions every backend applies: `Role`, `Permission`, the rank ladder, `PERMISSION_RULES`, `READONLY_ALLOWED_PERMISSIONS`, `normalize_role`, `role_allows`, and the strict `can_manage_role_assignment` / `assignable_roles` - you manage only roles below yours (owner, 2026-11-12), except that an admin also manages admins, never a super_admin (owner, 2026-11-13). Each service keeps only its membership reads |
