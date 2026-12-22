@@ -7,6 +7,7 @@ from ninja import NinjaAPI, Schema
 from ninja.errors import HttpError
 from ninja.security import HttpBearer
 
+from minty_shared import logctx
 from minty_shared.django.errors import ApiRefusal, register_error_handlers
 
 api = NinjaAPI(urls_namespace="shared-test")
@@ -100,8 +101,29 @@ def share(request, secret: str):
     return {"ok": True}
 
 
+@api.get("/coded")
+def coded(request):
+    from django.http import JsonResponse
+
+    return JsonResponse(
+        {"error": "Xero took too long. Try again.", "code": "XERO_TIMEOUT"}, status=502
+    )
+
+
+@api.get("/reports/{report_id}/publish")
+def publish(request, report_id: str):
+    from uuid import UUID
+
+    logctx.bind(user=UUID(int=1), entity=UUID(int=2))
+    raise RuntimeError("publish fell over")
+
+
+def plain_boom(request, n):
+    raise ValueError("plain view")
+
+
 def loggable_path(p: str) -> str:
     return "/api/share/[redacted]" if p.startswith("/api/share/") else p
 
 
-urlpatterns = [path("api/", api.urls)]
+urlpatterns = [path("api/", api.urls), path("plain/<int:n>/boom", plain_boom)]

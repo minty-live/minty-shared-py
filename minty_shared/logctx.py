@@ -3,8 +3,10 @@
     2026-10-22T08:42:15.123Z INFO [trace=a1b2c3d4] [user=<uuid>|entity=<uuid>|step=payment.approve] Bill approved
 
 * ``trace`` follows one request across services: taken from an incoming ``X-Request-ID`` when it
-  is well formed (``start_trace``), otherwise 8 fresh hex digits; echoed on the response and sent
-  on every call to another Minty backend (``outgoing_headers``).
+  is well formed (``start_trace``: 8-32 lowercase hex digits, or a UUID - the front ends send one
+  per call, v0.39), otherwise a fresh UUID's 32 hex digits; echoed on the response and sent on
+  every call to another Minty backend (``outgoing_headers``). ``request_uuid`` is the trace as the
+  ``request_id`` of a ``ui_event`` error row, joining a customer's on-screen error to the API's.
 * ``user`` / ``entity`` are bound by the auth layer once a request is authorised (``bind``) - never
   from a client value that has not been checked - and print as full ids.
 * ``step`` names the unit of work (``with log_step("payment.approve"):``); a framework sets the
@@ -21,7 +23,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import re
-import secrets
+import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -39,6 +41,9 @@ _step: contextvars.ContextVar[str] = contextvars.ContextVar("minty_step", defaul
 # Lowercase hex only: an incoming header is written into every log line, so anything else
 # (newlines, brackets, a forged "[user=...]") is replaced, never echoed.
 _TRACE_RE = re.compile(r"[0-9a-f]{8,32}")
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 
 def _text(value: object) -> str:
@@ -51,7 +56,9 @@ def _text(value: object) -> str:
 def start_trace(incoming: str | None = None) -> str:
     """Begin a unit of work (a request, a scheduler pass, a command): every value is cleared,
     and the trace is ``incoming`` when it is 8-32 lowercase hex digits, else a fresh 8."""
-    trace = incoming if incoming and _TRACE_RE.fullmatch(incoming) else secrets.token_hex(4)
+    if incoming and _UUID_RE.fullmatch(incoming):
+        incoming = incoming.replace("-", "").lower()
+    trace = incoming if incoming and _TRACE_RE.fullmatch(incoming) else uuid.uuid4().hex
     _trace.set(trace)
     _user.set(NONE)
     _entity.set(NONE)
@@ -98,6 +105,12 @@ def current() -> dict[str, str]:
         "entity": _entity.get(),
         "step": _step.get(),
     }
+
+
+def request_uuid() -> uuid.UUID | None:
+    """The current trace as a UUID (a 32-digit trace; a shorter one from an old caller is None)."""
+    trace = _trace.get()
+    return uuid.UUID(trace) if len(trace) == 32 else None
 
 
 def outgoing_headers() -> dict[str, str]:

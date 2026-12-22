@@ -29,6 +29,8 @@ from ninja import NinjaAPI
 from ninja.errors import AuthenticationError, HttpError
 from ninja.errors import ValidationError as SchemaValidationError
 
+from minty_shared.django.ui_events import note_error
+
 HOUSE_FALLBACK = "Something went wrong on my end. Mind trying again?"
 UNAUTHORIZED = "Unauthorized"
 NOT_FOUND = "I couldn't find that."
@@ -139,11 +141,13 @@ def register_error_handlers(
     @api.exception_handler(SchemaValidationError)
     def on_schema_validation(request: Any, exc: SchemaValidationError):  # pyright: ignore[reportUnusedFunction]
         logger.warning("Schema validation refused %s: %s", request.path, exc.errors)
+        note_error(request, exc)
         body = envelope(validation_message(exc.errors), field_messages(exc.errors))
         return api.create_response(request, body, status=422)
 
     @api.exception_handler(ApiRefusal)
     def on_refusal(request: Any, exc: ApiRefusal):  # pyright: ignore[reportUnusedFunction]
+        note_error(request, exc)
         if exc.status >= 500:
             logger.error("Refused %s on %s: %s", exc.status, request.path, exc.message)
         else:
@@ -158,6 +162,7 @@ def register_error_handlers(
             fields = getattr(exc, "fields", None)
             extra = getattr(exc, "extra", None) or {}
             message = getattr(exc, "message", None) or str(exc)
+            note_error(request, exc)
             logger.warning("Refused %s on %s: %s", code, request.path, message)
             return api.create_response(request, envelope(message, fields, **extra), status=code)
 
@@ -171,6 +176,7 @@ def register_error_handlers(
     @api.exception_handler(HttpError)
     def on_http_error(request: Any, exc: HttpError):  # pyright: ignore[reportUnusedFunction]
         # Also ninja's AuthorizationError (403) and Throttled (429), both HttpErrors.
+        note_error(request, exc)
         return api.create_response(request, {"error": str(exc)}, status=exc.status_code)
 
     @api.exception_handler(Http404)
@@ -182,4 +188,5 @@ def register_error_handlers(
     @api.exception_handler(Exception)
     def on_unhandled(request: Any, exc: Exception):  # pyright: ignore[reportUnusedFunction]
         logger.exception("Unhandled error on %s: %r", request.path, exc)
+        note_error(request, exc)
         return api.create_response(request, {"error": house_fallback}, status=500)

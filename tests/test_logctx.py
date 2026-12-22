@@ -98,7 +98,18 @@ def test_start_trace_accepts_well_formed_ids(good):
 def test_start_trace_replaces_bad_ids(bad):
     trace = logctx.start_trace(bad)
     assert trace != bad
-    assert re.fullmatch(r"[0-9a-f]{8}", trace)
+    assert re.fullmatch(r"[0-9a-f]{32}", trace)
+    assert logctx.request_uuid() is not None
+
+
+def test_a_uuid_from_a_front_end_is_the_trace_and_the_request_id():
+    import uuid
+
+    sent = uuid.uuid4()
+    assert logctx.start_trace(str(sent).upper()) == sent.hex
+    assert logctx.request_uuid() == sent
+    logctx.start_trace("a1b2c3d4")  # an old caller's short trace: kept, but no request id
+    assert logctx.request_uuid() is None
 
 
 def test_start_trace_clears_the_previous_request():

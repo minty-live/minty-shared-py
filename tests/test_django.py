@@ -134,7 +134,7 @@ def test_the_trace_is_kept_echoed_and_the_line_written(client, access_lines):
 def test_a_missing_or_malformed_trace_is_replaced(client, access_lines, bad):
     kw = {"HTTP_X_REQUEST_ID": bad} if bad else {}
     resp = client.get("/api/items", **kw)
-    assert re.fullmatch(r"[0-9a-f]{8}", resp["X-Request-ID"])
+    assert re.fullmatch(r"[0-9a-f]{32}", resp["X-Request-ID"])
 
 
 def test_each_method_of_one_path_names_its_own_operation(client, access_lines):
