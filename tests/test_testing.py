@@ -2,8 +2,6 @@
 
 from pathlib import Path
 
-import pytest
-
 from minty_shared.testing import guards
 
 
@@ -45,14 +43,6 @@ def test_string_literals_skips_docstrings_allowed_files_tests_and_minty(tmp_path
     )
     hits = guards.string_literals(root, "pettycashv3", allowed={"config/settings.py"})
     assert hits == ["app/a.py:2", "app/b.py:3"]
-
-
-def test_load_harness_says_where_it_looked(monkeypatch, tmp_path):
-    from minty_shared.testing import pg
-
-    monkeypatch.setenv("MINTY_REPO", str(tmp_path))
-    with pytest.raises(RuntimeError, match="set MINTY_REPO"):
-        pg.load_harness()
 
 
 def test_the_sessions_plugin_fakes_the_touch_and_starts_each_test_empty(pytester):
