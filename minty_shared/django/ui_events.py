@@ -310,8 +310,9 @@ def write(row: dict[str, Any]) -> None:
         params["props"] = json.dumps(params["props"])
     for i, domain in enumerate(STAFF_DOMAINS):
         params[f"staff_{i}"] = f"%@{domain}"
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute(_insert_sql(_schema()), params)
+    with transaction.atomic():  # pyright: ignore[reportGeneralTypeIssues] - Django has no stubs
+        with connection.cursor() as cursor:
+            cursor.execute(_insert_sql(_schema()), params)
 
 
 def _admit(row: dict[str, Any]) -> bool:
