@@ -68,6 +68,7 @@ Extra ``django``.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import uuid
@@ -77,6 +78,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from django.apps import apps
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, transaction
 from django.db.models import Count, F, Min, Q, Sum
 from django.utils import timezone
@@ -1073,3 +1075,162 @@ def finish(read_id: uuid.UUID, extraction: Any, policy: Policy) -> None:
         latency_ms=audit.get("latency_ms"),
         finished_at=timezone.now(),
     )
+
+
+# --- what the AI answered, and what the person saved (ai_read_answer, the user 2026-12-23) -------
+
+#: The record a module's reading becomes: Petty Cash's expense line, Payment Request's bill.
+ANSWER_RECORD = {MODULE_PETTY_CASH: "report_expense_id", MODULE_PAYMENT_REQUEST: "bill_id"}
+
+
+def record_answer(
+    read_id: uuid.UUID, entity_id: Any, user_id: Any, module: str, answer: dict
+) -> None:
+    """Keep what the AI answered on ``read_id`` - the suggestions exactly as the browser gets them -
+    so it can later be compared with what the person saved. Values read off the document, on
+    purpose (the user, 2026-12-23); never put them in a log line."""
+    if module not in MODULES:
+        raise ValueError(f"unknown module {module!r}")
+    if not isinstance(answer, dict):
+        raise TypeError("answer must be the suggestions object")
+    apps.get_model("minty_db", "AiReadAnswer").objects.create(
+        ai_read_id=read_id,
+        entity_id=entity_id,
+        user_id=user_id,
+        module=module,
+        answer=as_json(answer),
+    )
+
+
+def stamp_submitted(*, entity_id: Any, module: str, record_id: Any, submitted: dict) -> bool:
+    """The record was submitted (a Payment Request draft sent, perhaps by a colleague of the one who
+    read it): stamp ``submitted`` on the reading already linked to it, unless one is there. The
+    person was checked when the reading was linked (``link_answer``). True when stamped; a record
+    with no reading is nothing to do."""
+    if module not in MODULES:
+        raise ValueError(f"unknown module {module!r}")
+    column = ANSWER_RECORD[module]
+    stamped = (
+        apps.get_model("minty_db", "AiReadAnswer")
+        .objects.filter(
+            entity_id=entity_id, module=module, submitted_at__isnull=True, **{column: record_id}
+        )
+        .update(submitted=as_json(submitted), submitted_at=timezone.now())
+    )
+    return bool(stamped)
+
+
+#: A record's six exchange columns (``fx.COLUMNS``) by the keys of a reading's ``exchange``.
+EXCHANGE_KEYS = {
+    "original_currency": "original_currency",
+    "original_amount": "original_amount",
+    "exchange_rate": "rate",
+    "exchange_rate_date": "rate_date",
+    "exchange_rate_basis": "date_basis",
+    "exchange_rate_source": "source",
+}
+
+
+def submitted_exchange(columns: dict) -> dict | None:
+    """A saved record's exchange columns under the keys a reading's ``exchange`` uses, so the two
+    compare key for key; None when the record was not converted."""
+    if not columns.get("original_currency"):
+        return None
+    return {key: columns.get(column) for column, key in EXCHANGE_KEYS.items()}
+
+
+def as_json(values: dict) -> dict:
+    """``values`` as the browser gets them: decimals and dates as text (Django's JSON encoder)."""
+    return json.loads(json.dumps(values, cls=DjangoJSONEncoder))
+
+
+@dataclass(frozen=True)
+class AnswerRow:
+    """The parts of an ai_read_answer row that decide whether a save may link it."""
+
+    entity_id: Any
+    user_id: Any
+    module: str
+    record_id: Any
+    submitted: bool
+
+
+def link_refusal(
+    row: AnswerRow | None, *, entity_id: Any, user_id: Any, module: str, record_id: Any
+) -> str | None:
+    """Why a save may not link this reading (a short reason for the log), or None when it may: the
+    reading must exist and be this company's, this person's and this module's, and not already
+    belong to another record."""
+    if row is None:
+        return "no answer for this read"
+    if str(row.entity_id) != str(entity_id):
+        return "another company's read"
+    if row.module != module:
+        return "another module's read"
+    if user_id is None or row.user_id is None or str(row.user_id) != str(user_id):
+        return "another person's read"
+    if row.record_id is not None and str(row.record_id) != str(record_id):
+        return "read already belongs to another record"
+    return None
+
+
+def link_answer(
+    read_id: uuid.UUID,
+    *,
+    entity_id: Any,
+    user_id: Any,
+    module: str,
+    record_id: Any,
+    submitted: dict | None = None,
+) -> bool:
+    """Link the reading ``read_id`` to the record it became (an expense line or a bill) and, given
+    ``submitted`` (the values the person saved, same keys as the answer), stamp the first
+    submission; a later one leaves it. Call it inside the save's transaction.
+
+    One reading per record: when the record already has another reading that was never submitted
+    (a Payment Request draft read again before submitting), that one is unlinked; one already
+    submitted is kept and this one is not linked. A reading that may not be linked
+    (``link_refusal``) is logged with its id only and the save goes on: True when linked."""
+    if module not in MODULES:
+        raise ValueError(f"unknown module {module!r}")
+    column = ANSWER_RECORD[module]
+    model = apps.get_model("minty_db", "AiReadAnswer")
+    with transaction.atomic():  # pyright: ignore[reportGeneralTypeIssues] - Django has no stubs
+        found = model.objects.select_for_update().filter(ai_read_id=read_id).first()
+        row = (
+            None
+            if found is None
+            else AnswerRow(
+                entity_id=found.entity_id,
+                user_id=found.user_id,
+                module=found.module,
+                record_id=getattr(found, column),
+                submitted=found.submitted_at is not None,
+            )
+        )
+        why = link_refusal(
+            row, entity_id=entity_id, user_id=user_id, module=module, record_id=record_id
+        )
+        if why:
+            logger.warning("ai: answer not linked (%s) read=%s", why, read_id)
+            return False
+        assert found is not None
+        if getattr(found, column) is None:
+            other = (
+                model.objects.select_for_update()
+                .filter(**{column: record_id})
+                .exclude(id=found.id)
+                .first()
+            )
+            if other is not None and other.submitted_at is not None:
+                logger.info(
+                    "ai: answer not linked (record already has a submitted read) read=%s", read_id
+                )
+                return False
+            if other is not None:
+                model.objects.filter(id=other.id).update(**{column: None})
+        changes: dict[str, Any] = {column: record_id}
+        if submitted is not None and found.submitted_at is None:
+            changes.update(submitted=as_json(submitted), submitted_at=timezone.now())
+        model.objects.filter(id=found.id).update(**changes)
+        return True

@@ -647,3 +647,106 @@ def test_the_start_allowance_ends_at_the_first_charge_when_that_comes_before_the
     )
     assert Subscription(modules=(paid_early,)).start_ends_at() == early
     assert plan_grants([], Subscription(modules=(paid_early,)), CYCLES, at(11, 20)).due == ()
+
+
+# --- what the AI answered and what the person saved (the user, 2026-12-23) ------------------------
+
+
+def _answer_row(**over):
+    from minty_shared.django.ai_allowance import AnswerRow
+
+    base = {
+        "entity_id": "e1",
+        "user_id": "u1",
+        "module": "petty_cash",
+        "record_id": None,
+        "submitted": False,
+    }
+    return AnswerRow(**{**base, **over})
+
+
+def _refusal(row, **over):
+    from minty_shared.django.ai_allowance import link_refusal
+
+    asked = {"entity_id": "e1", "user_id": "u1", "module": "petty_cash", "record_id": "line1"}
+    return link_refusal(row, **{**asked, **over})
+
+
+def test_the_reader_s_own_reading_links_to_its_record_and_again_to_the_same_one():
+    assert _refusal(_answer_row()) is None
+    assert _refusal(_answer_row(record_id="line1", submitted=True)) is None
+
+
+@pytest.mark.parametrize(
+    "row, asked, says",
+    [
+        (None, {}, "no answer"),
+        ({"entity_id": "e2"}, {}, "another company"),
+        ({"module": "payment_request"}, {}, "another module"),
+        ({"user_id": "u2"}, {}, "another person"),
+        ({"user_id": None}, {}, "another person"),
+        ({}, {"user_id": None}, "another person"),
+        ({"record_id": "line9"}, {}, "another record"),
+    ],
+)
+def test_a_reading_that_is_not_this_person_s_for_this_record_is_not_linked(row, asked, says):
+    found = None if row is None else _answer_row(**row)
+    assert says in _refusal(found, **asked)
+
+
+def test_ids_compare_as_text_so_a_uuid_matches_its_string():
+    import uuid
+
+    company, person = uuid.uuid4(), uuid.uuid4()
+    row = _answer_row(entity_id=company, user_id=person)
+    assert _refusal(row, entity_id=str(company), user_id=str(person)) is None
+
+
+def test_an_answer_needs_a_known_module_and_the_suggestions_object():
+    from minty_shared.django.ai_allowance import (
+        ANSWER_RECORD,
+        link_answer,
+        record_answer,
+        stamp_submitted,
+    )
+
+    assert ANSWER_RECORD == {"petty_cash": "report_expense_id", "payment_request": "bill_id"}
+    with pytest.raises(ValueError, match="unknown module"):
+        record_answer("r", "e", "u", "tracker", {})
+    with pytest.raises(TypeError, match="suggestions"):
+        record_answer("r", "e", "u", "petty_cash", None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown module"):
+        link_answer("r", entity_id="e", user_id="u", module="tracker", record_id="x")
+    with pytest.raises(ValueError, match="unknown module"):
+        stamp_submitted(entity_id="e", module="tracker", record_id="x", submitted={})
+
+
+def test_an_answer_is_kept_as_the_browser_gets_it():
+    from datetime import date
+
+    from minty_shared.django.ai_allowance import as_json
+
+    kept = as_json(
+        {"amount": {"value": Decimal("12.50")}, "document_date": {"value": date(2026, 12, 23)}}
+    )
+    assert kept == {"amount": {"value": "12.50"}, "document_date": {"value": "2026-12-23"}}
+
+
+def test_a_saved_exchange_compares_key_for_key_with_the_reading_s():
+    from minty_shared import fx
+    from minty_shared.django.ai_allowance import EXCHANGE_KEYS, submitted_exchange
+
+    assert set(EXCHANGE_KEYS) == set(fx.COLUMNS)
+    columns = dict.fromkeys(fx.COLUMNS)
+    assert submitted_exchange(columns) is None
+    columns.update(
+        original_currency="USD", original_amount=Decimal("10.00"), exchange_rate=Decimal("7.8")
+    )
+    assert submitted_exchange(columns) == {
+        "original_currency": "USD",
+        "original_amount": Decimal("10.00"),
+        "rate": Decimal("7.8"),
+        "rate_date": None,
+        "date_basis": None,
+        "source": None,
+    }
