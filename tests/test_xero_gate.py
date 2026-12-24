@@ -29,6 +29,10 @@ class FakeDB:
         self.rows: dict[str, tuple[float, float]] = {}  # org -> (tokens, refilled_at)
         self.locks: dict[str, object] = {}  # advisory key -> holding connection
         self.statements: list[str] = []
+        self.opened: list[FakeConn] = []
+
+    def open_connections(self) -> int:
+        return sum(1 for c in self.opened if not c.closed)
 
 
 class FakeCursor:
@@ -105,7 +109,13 @@ def db(monkeypatch, settings):
     settings.DB_SCHEMA = "pettycashv3"
     fake = FakeDB()
     xero_gate.close()
-    monkeypatch.setattr(xero_gate, "_new_connection", lambda: FakeConn(fake))
+
+    def connect():
+        conn = FakeConn(fake)
+        fake.opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(xero_gate, "_new_connection", connect)
 
     def sleep(seconds):
         fake.slept.append(seconds)
@@ -215,6 +225,46 @@ def test_the_slot_is_released_after_the_call_even_when_it_raises(db, monkeypatch
     with pytest.raises(requests.ConnectionError):
         _call()
     assert db.locks == {}
+
+
+def test_no_connection_is_left_open_after_a_call(db, xero, monkeypatch):
+    """2026-12-24, prestaging: a connection kept per thread for the thread's life filled the session
+    pooler (15 clients) with idle gate connections from every gunicorn thread that called Xero."""
+    during: list[int] = []
+
+    def get(url, **kwargs):
+        during.append(db.open_connections())
+        return _Answer(200)
+
+    monkeypatch.setattr(requests, "get", get)
+    for _ in range(3):
+        assert _call().status_code == 200
+    assert during == [1, 1, 1], "one connection while the call holds its slot"
+    assert db.open_connections() == 0
+    assert db.locks == {}
+
+
+def test_no_connection_is_held_while_waiting_for_the_budget(db, xero, monkeypatch):
+    open_while_waiting: list[int] = []
+    sleep = ratelimit.sleep
+
+    def watch(seconds):
+        open_while_waiting.append(db.open_connections())
+        sleep(seconds)
+
+    monkeypatch.setattr(ratelimit, "sleep", watch)
+    for _ in range(int(xero_gate.BURST) + 1):  # the last one waits for a token
+        assert _call().status_code == 200
+    assert open_while_waiting and set(open_while_waiting) == {0}
+    assert db.open_connections() == 0
+
+
+def test_a_call_held_back_closes_its_connection(db, xero):
+    other = FakeConn(db)
+    for slot in range(xero_gate.SLOTS):
+        db.locks[xero_gate._slot_key(ORG, slot)] = other
+    assert _call().status_code == 429
+    assert db.open_connections() == 0
 
 
 def test_a_background_job_waits_within_its_patient_budget(db, xero):

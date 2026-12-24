@@ -18,10 +18,13 @@ bills spend the minute in seconds. :func:`send` is the one way a service calls X
 * A call with no ``Xero-Tenant-Id`` header (the connections list, the token endpoint) is not
   counted: Xero's per-organisation limits do not apply to it.
 
-The gate uses **its own autocommit connection** (one per thread), never the request's: a caller
-inside ``transaction.atomic`` (accounts-api's sync holds its company lock while it reads Xero) would
+The gate uses **its own autocommit connection**, never the request's: a caller inside
+``transaction.atomic`` (accounts-api's sync holds its company lock while it reads Xero) would
 otherwise keep the budget row locked until it commits, and an advisory lock must outlive no call.
-Call :func:`close` at the end of a thread that used the gate.
+**The connection lives for one turn** (v0.44, 2026-12-24): opened when a call starts its turn,
+closed when the turn ends, and closed while it waits for the budget (nothing is held then). v0.43
+kept one per thread for the thread's life, and every web server thread that had called Xero kept an
+idle connection: prestaging's session pooler (15 clients) filled up and requests got 500s.
 
 Setting ``MINTY_XERO_GATE`` (required, ``True`` or ``False``): ``False`` only in tests whose
 database has no ``xero_rate_budget`` (each service's test settings say so). The gate never fails a
@@ -125,7 +128,8 @@ def _connection() -> Any:
 
 
 def close() -> None:
-    """Close this thread's gate connection (a background thread's last step)."""
+    """Close this thread's gate connection, if one is open (every turn ends with it; harmless to
+    call again, as background threads still do on their way out)."""
     conn = getattr(_local, "conn", None)
     _local.conn = None
     _local.wrapper = None
@@ -227,24 +231,33 @@ def turn(org: str) -> Iterator[None]:
     :class:`GateBusy` when the turn is further away. The slot is released when the block ends."""
     limit = _wait_limit()
     waited = 0.0
-    while True:
-        wait = _take_token(org)
-        if wait <= 0:
-            break
-        waited = _wait(org, wait, "no call left this minute", waited, limit)
-    polls = 0
-    while True:
-        slot = _try_slot(org)
-        if slot is not None:
-            break
-        waited = _wait(
-            org, SLOT_POLL_SECONDS, f"{SLOTS} calls already running", waited, limit, log=polls == 0
-        )
-        polls += 1
     try:
-        yield
+        while True:
+            wait = _take_token(org)
+            if wait <= 0:
+                break
+            close()  # nothing is held while it waits for a token: no idle connection meanwhile
+            waited = _wait(org, wait, "no call left this minute", waited, limit)
+        polls = 0
+        while True:
+            slot = _try_slot(org)
+            if slot is not None:
+                break
+            waited = _wait(
+                org,
+                SLOT_POLL_SECONDS,
+                f"{SLOTS} calls already running",
+                waited,
+                limit,
+                log=polls == 0,
+            )
+            polls += 1
+        try:
+            yield
+        finally:
+            _release_slot(org, slot)
     finally:
-        _release_slot(org, slot)
+        close()  # the turn's connection never outlives it (Postgres frees any lock it still held)
 
 
 # ---- the call ------------------------------------------------------------------------------------
