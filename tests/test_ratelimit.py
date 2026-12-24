@@ -49,13 +49,17 @@ def test_a_person_waiting_never_waits_long_and_is_tried_once_more_only(slept):
     assert ratelimit.call(long_wait, what="GET Contacts").status_code == 429
     assert slept == [] and len(long_wait.calls) == 1
 
-    twice = _sender(_Answer(429, {"Retry-After": "1"}), _Answer(429, {"Retry-After": "1"}), _Answer(200))
+    twice = _sender(
+        _Answer(429, {"Retry-After": "1"}), _Answer(429, {"Retry-After": "1"}), _Answer(200)
+    )
     assert ratelimit.call(twice, what="GET Contacts").status_code == 429
     assert slept == [1.0] and len(twice.calls) == 2
 
 
 def test_a_background_job_waits_as_long_as_the_service_says(slept):
-    send = _sender(_Answer(429, {"Retry-After": "40"}), _Answer(429, {"Retry-After": "15"}), _Answer(201))
+    send = _sender(
+        _Answer(429, {"Retry-After": "40"}), _Answer(429, {"Retry-After": "15"}), _Answer(201)
+    )
     with ratelimit.patient():
         assert ratelimit.call(send, what="POST Files").status_code == 201
     assert slept == [40.0, 15.0]
@@ -101,7 +105,9 @@ def test_an_answer_without_headers_is_handled(slept):
 
 
 def test_each_wait_is_logged(slept, caplog):
-    send = _sender(_Answer(429, {"Retry-After": "2", "X-Rate-Limit-Problem": "minute"}), _Answer(200))
+    send = _sender(
+        _Answer(429, {"Retry-After": "2", "X-Rate-Limit-Problem": "minute"}), _Answer(200)
+    )
     with caplog.at_level("WARNING", logger="minty_shared.ratelimit"):
         ratelimit.call(send, what="GET Contacts")
     assert "GET Contacts" in caplog.text and "minute" in caplog.text and "2 s" in caplog.text

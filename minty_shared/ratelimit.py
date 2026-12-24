@@ -53,13 +53,33 @@ def sleep(seconds: float) -> None:
 
 
 @contextmanager
-def patient(budget: float = PATIENT_BUDGET_SECONDS, longest: float = PATIENT_WAIT_SECONDS) -> Iterator[None]:
+def patient(
+    budget: float = PATIENT_BUDGET_SECONDS, longest: float = PATIENT_WAIT_SECONDS
+) -> Iterator[None]:
     """Inside the block, calls wait out longer limits: ``longest`` seconds a wait, ``budget`` in all."""
     token = _patience.set(_Patience(longest=float(longest), left=float(budget)))
     try:
         yield
     finally:
         _patience.reset(token)
+
+
+def allowance() -> float | None:
+    """Seconds this ``patient()`` block may still wait for one thing (at most ``longest``, at most
+    what is left of its budget); None outside a patient block - the caller uses its own short limit.
+    For a wait that is not a 429 (``minty_shared.django.xero_gate``'s shared budget)."""
+    patience = _patience.get()
+    if patience is None:
+        return None
+    return max(0.0, min(patience.longest, patience.left))
+
+
+def spend(seconds: float) -> None:
+    """Count ``seconds`` waited outside :func:`call` against the patient block's budget (no-op
+    outside one)."""
+    patience = _patience.get()
+    if patience is not None:
+        patience.left = max(0.0, patience.left - max(0.0, seconds))
 
 
 def _headers(answer: Any) -> dict:
@@ -72,8 +92,11 @@ def _retry_after(answer: Any) -> float | None:
     headers = _headers(answer)
     if str(headers.get("X-Rate-Limit-Problem") or "").strip().lower() == "day":
         return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return DEFAULT_WAIT_SECONDS
     try:
-        seconds = float(headers.get("Retry-After"))
+        seconds = float(raw)
     except (TypeError, ValueError):
         return DEFAULT_WAIT_SECONDS
     return seconds if seconds >= 0 else DEFAULT_WAIT_SECONDS
@@ -104,7 +127,13 @@ def call[R](send: Callable[[], R], *, what: str) -> R:
         if wait is None:
             logger.warning("%s: rate limited (429, %s limit); not waited for", what, problem)
             return answer
-        logger.warning("%s: rate limited (429, %s limit); waiting %g s, then try %d of %d", what, problem, wait,
-                       attempt + 1, tries)
+        logger.warning(
+            "%s: rate limited (429, %s limit); waiting %g s, then try %d of %d",
+            what,
+            problem,
+            wait,
+            attempt + 1,
+            tries,
+        )
         sleep(wait)
     raise AssertionError("unreachable")  # the loop always returns
