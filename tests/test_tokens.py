@@ -201,6 +201,55 @@ def test_an_ended_sign_in_stays_ended_while_accounts_api_is_unreachable():
     assert gate.alive("gone", touch) is False
 
 
+def test_a_sign_out_ends_a_remembered_sign_in_at_once():
+    """v0.45 (the user, 2026-12-25): the remembered "alive" is checked against the sign-in's row on
+    every call, so a sign-out (row deleted) ends the token at once, not up to a minute later."""
+    clock = _Clock()
+    touch, calls = _touches({"s1": True})
+    rows = {"s1"}
+    gate = tokens.SessionGate(clock=clock)
+    assert gate.alive("s1", touch, still_open=lambda sid: sid in rows)
+    clock.now += 10
+    assert gate.alive("s1", touch, still_open=lambda sid: sid in rows)
+    rows.clear()  # signed out
+    clock.now += 1
+    assert gate.alive("s1", touch, still_open=lambda sid: sid in rows) is False
+    assert gate.alive("s1", touch) is False  # remembered as ended
+    assert calls == ["s1"]
+
+
+def test_the_row_is_also_read_while_accounts_api_cannot_answer():
+    clock = _Clock()
+    answers = {"s1": True}
+    touch, _ = _touches(answers)
+    gate = tokens.SessionGate(clock=clock)
+    assert gate.alive("s1", touch)
+    clock.now += 61
+    answers["s1"] = tokens.SessionCheckError("down")
+    assert gate.alive("s1", touch, still_open=lambda sid: False) is False
+
+
+def test_a_fresh_touch_needs_no_row_read():
+    reads = []
+    touch, _ = _touches({"s1": True})
+    gate = tokens.SessionGate(clock=_Clock())
+    assert gate.alive("s1", touch, still_open=lambda sid: reads.append(sid) or True)
+    assert reads == []
+
+
+def test_session_alive_passes_the_row_check_on(monkeypatch):
+    monkeypatch.setattr(tokens, "touch_over_http", lambda url, secret, sid: True)
+    tokens.SESSIONS.forget()
+    try:
+        assert tokens.session_alive("s9", "http://accounts", "k", still_open=lambda sid: True)
+        assert (
+            tokens.session_alive("s9", "http://accounts", "k", still_open=lambda sid: False)
+            is False
+        )
+    finally:
+        tokens.SESSIONS.forget()
+
+
 def test_forget_empties_the_cache():
     touch, calls = _touches({"s1": True})
     gate = tokens.SessionGate(clock=_Clock())

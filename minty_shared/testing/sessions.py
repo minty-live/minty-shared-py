@@ -6,7 +6,9 @@ sign-in lives - unless the test ends it with ``hub_sessions.end(sid)``. ``hub_se
 lists the sids that were asked about. (v0.9) ``hub_sessions.unreachable()`` makes every touch fail
 as an unreachable accounts-api would (``SessionCheckError``); ``reachable()`` undoes it. (v0.30)
 ``hub_sessions.owe_terms(sid)`` makes a sign-in's person owe the Terms (``TermsOwedError``);
-``accept_terms(sid)`` clears it.
+``accept_terms(sid)`` clears it. (v0.45) It also stands in for
+:func:`minty_shared.django.sessions.still_open` (when Django is installed): a sign-in ended with
+``end(sid)`` has no row either.
 """
 
 from __future__ import annotations
@@ -43,6 +45,9 @@ class HubSessions:
     def reachable(self) -> None:
         self.down = False
 
+    def still_open(self, sid: str) -> bool:
+        return sid not in self.ended
+
     def touch(self, accounts_api_url: str, secret: str, sid: str, **kwargs: Any) -> bool | str:
         self.calls.append(sid)
         if self.down:
@@ -56,6 +61,12 @@ class HubSessions:
 def hub_sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[HubSessions]:
     fake = HubSessions()
     monkeypatch.setattr(tokens, "touch_over_http", fake.touch)
+    try:
+        from minty_shared.django import sessions as session_rows
+    except ImportError:  # no Django: nothing to stand in for
+        pass
+    else:
+        monkeypatch.setattr(session_rows, "still_open", fake.still_open)
     tokens.SESSIONS.forget()
     yield fake
     tokens.SESSIONS.forget()

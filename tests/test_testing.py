@@ -78,7 +78,17 @@ def test_the_sessions_plugin_fakes_the_touch_and_starts_each_test_empty(pytester
                 tokens.session_alive("s1", "https://a.test", "k")
             hub_sessions.accept_terms("s1")
             assert tokens.session_alive("s1", "https://a.test", "k") is True
+
+        def test_an_ended_sign_in_has_no_row_either(hub_sessions):
+            from minty_shared.django import sessions
+
+            def alive():
+                return tokens.session_alive("s1", "https://a.test", "k", still_open=sessions.still_open)
+
+            assert alive() is True
+            hub_sessions.end("s1")
+            assert alive() is False  # remembered "alive", but the row is gone: ended at once
         """
     )
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:django")
-    result.assert_outcomes(passed=4)
+    result.assert_outcomes(passed=5)

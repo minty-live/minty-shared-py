@@ -14,7 +14,10 @@
   assertion scoped ``session-touch``) whether that session still lives, which also counts as
   activity and keeps it alive. At most once a minute per ``sid`` per process
   (:class:`SessionGate`); a session that has ended answers 410 and the caller refuses the token
-  (401), so signing out of Minty, or 60 idle minutes, ends every app. A token with no ``sid``
+  (401), so signing out of Minty, or 60 idle minutes, ends every app. (v0.45, the user,
+  2026-12-25) A caller that can read the sign-in's row passes ``still_open``
+  (:func:`minty_shared.django.sessions.still_open`): a remembered "alive" is checked against it on
+  every call, so a sign-out ends the token at once in every API, not up to a minute later. A token with no ``sid``
   (minted before v0.8) is alive until it expires. accounts-api unreachable or answering anything
   but 200/410 is logged at ERROR, and (v0.9, owner 2026-11-19: "short grace, then refuse") the
   token is honoured only while its sign-in was confirmed alive in the last 5 minutes
@@ -205,13 +208,23 @@ class SessionGate:
         self._seen: dict[str, tuple[float, bool, float | None]] = {}
         self._lock = threading.Lock()
 
-    def alive(self, sid: str | None, touch: Callable[[str], bool | str]) -> bool:
+    def alive(
+        self,
+        sid: str | None,
+        touch: Callable[[str], bool | str],
+        *,
+        still_open: Callable[[str], bool] | None = None,
+    ) -> bool:
+        """``still_open(sid)`` (v0.45), when given, reads the sign-in's row: a remembered or
+        grace-honoured "alive" is checked against it, and a row gone ends the sign-in at once."""
         if not sid:
             return True  # minted before v0.8: lives until it expires
         now = self._clock()
         with self._lock:
             seen = self._seen.get(sid)
         if seen is not None and now < seen[0]:
+            if seen[1] and still_open is not None and not still_open(sid):
+                return self._ended(sid, seen[0])
             return seen[1]
         until = now + self._interval
         try:
@@ -244,6 +257,8 @@ class SessionGate:
             answer = True
             # honoured on the strength of the last confirmation: never past the grace
             until = min(until, confirmed + self._grace)
+            if still_open is not None and not still_open(sid):
+                return self._ended(sid, until)
         with self._lock:
             if len(self._seen) >= _SESSION_CACHE_LIMIT:
                 # still answering, or still able to vouch for a sign-in during an outage
@@ -255,6 +270,12 @@ class SessionGate:
             self._seen[sid] = (until, answer, confirmed)
         return answer
 
+    def _ended(self, sid: str, until: float) -> bool:
+        """Remember ``sid``'s sign-in as ended (its row is gone or past its expiry)."""
+        with self._lock:
+            self._seen[sid] = (until, False, None)
+        return False
+
     def forget(self) -> None:
         with self._lock:
             self._seen.clear()
@@ -264,12 +285,21 @@ class SessionGate:
 SESSIONS = SessionGate()
 
 
-def session_alive(sid: str | None, accounts_api_url: str, secret: str) -> bool:
+def session_alive(
+    sid: str | None,
+    accounts_api_url: str,
+    secret: str,
+    *,
+    still_open: Callable[[str], bool] | None = None,
+) -> bool:
     """Whether the hub session behind a token's ``sid`` lives (see the module note): False means
     refuse the token with a 401, which each app answers by handing the person over again;
     :class:`SessionCheckUnavailableError` (v0.9) means refuse the request with a 503;
-    :class:`TermsOwedError` (v0.30) means refuse it with a 403 (:func:`terms_owed_body`)."""
-    return SESSIONS.alive(sid, lambda s: touch_over_http(accounts_api_url, secret, s))
+    :class:`TermsOwedError` (v0.30) means refuse it with a 403 (:func:`terms_owed_body`).
+    ``still_open`` (v0.45): see :meth:`SessionGate.alive`."""
+    return SESSIONS.alive(
+        sid, lambda s: touch_over_http(accounts_api_url, secret, s), still_open=still_open
+    )
 
 
 # ---- telling the two 401s apart (v0.8, owner 2026-11-19) ----------------------------------------
@@ -288,6 +318,7 @@ def session_ended(
     secret: str,
     *,
     touch: Callable[[str], bool] | None = None,
+    still_open: Callable[[str], bool] | None = None,
 ) -> bool:
     """True when ``token`` is genuinely ours (its signature verifies - its EXPIRY is ignored, for
     this question only) and carries a ``sid`` whose hub sign-in has ended. A forged or malformed
@@ -302,8 +333,8 @@ def session_ended(
         return False
     try:
         if touch is None:
-            return not session_alive(sid, accounts_api_url, secret)
-        return not SESSIONS.alive(sid, touch)
+            return not session_alive(sid, accounts_api_url, secret, still_open=still_open)
+        return not SESSIONS.alive(sid, touch, still_open=still_open)
     except (SessionCheckUnavailableError, TermsOwedError):
         # cannot tell, or alive: a plain 401, renewed quietly - never a 503 or 403 here
         return False
