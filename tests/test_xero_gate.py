@@ -263,7 +263,7 @@ def test_a_wait_for_the_budget_is_logged_once_not_at_every_step(db, xero, monkey
     """dev 2026-12-24: one WARNING per 1.2 s step per caller, dozens a minute, while other callers
     took each new token first (v0.46: one line per wait)."""
     answers = iter([1.2, 1.2, 1.2, 0.0])
-    monkeypatch.setattr(xero_gate, "_take_token", lambda org: next(answers))
+    monkeypatch.setattr(xero_gate, "_take_token", lambda org, reserve=0.0: next(answers))
     with caplog.at_level("WARNING", logger="minty_shared.xero_gate"):
         assert _call().status_code == 200
     assert db.slept == [pytest.approx(1.2)] * 3
@@ -289,6 +289,43 @@ def test_a_background_job_waits_within_its_patient_budget(db, xero):
         assert ratelimit.allowance() == pytest.approx(0, abs=xero_gate.SLOT_POLL_SECONDS)
     assert answer.status_code == 429 and xero.sent == []
     assert sum(db.slept) == pytest.approx(2, abs=xero_gate.SLOT_POLL_SECONDS)
+
+
+def test_a_background_job_leaves_the_last_calls_for_people(db, xero):
+    # 2026-12-25 (the user: "Reserve calls"): a bulk publish took every new token, so a person's
+    # screen waited and then said "busy". A background call now leaves PEOPLE_RESERVE tokens.
+    db.rows[ORG] = (float(xero_gate.PEOPLE_RESERVE), db.now)
+    with ratelimit.patient(budget=60, longest=60):
+        assert _call().status_code == 200
+    assert db.slept == [pytest.approx(60 / xero_gate.RATE_PER_MINUTE)]
+
+
+def test_a_person_takes_one_of_the_calls_a_background_job_leaves(db, xero):
+    db.rows[ORG] = (float(xero_gate.PEOPLE_RESERVE), db.now)
+    assert _call().status_code == 200
+    assert db.slept == []
+    tokens, _ = db.rows[ORG]
+    assert tokens == pytest.approx(xero_gate.PEOPLE_RESERVE - 1)
+
+
+def test_a_background_burst_stops_at_the_reserve(db, xero):
+    with ratelimit.patient(budget=60, longest=60):
+        for _ in range(int(xero_gate.BURST - xero_gate.PEOPLE_RESERVE)):
+            assert _call().status_code == 200
+    assert db.slept == []
+    tokens, _ = db.rows[ORG]
+    assert tokens == pytest.approx(xero_gate.PEOPLE_RESERVE)
+
+
+def test_a_background_job_never_takes_the_last_slot(db, xero):
+    other = FakeConn(db)
+    for slot in range(xero_gate.SLOTS - 1):
+        db.locks[xero_gate._slot_key(ORG, slot)] = other
+    with ratelimit.patient(budget=2, longest=60):
+        answer = _call()
+    assert answer.status_code == 429 and xero.sent == []
+    assert _call().status_code == 200  # a person gets the slot kept free
+    assert len(xero.sent) == 1
 
 
 def test_a_call_without_an_organisation_is_not_counted(db, xero):

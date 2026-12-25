@@ -15,6 +15,11 @@ bills spend the minute in seconds. :func:`send` is the one way a service calls X
   against its budget. Each wait is logged once, at WARNING. When the wait would be longer, the call is not
   sent and answers as Xero's own 429 does (``Retry-After`` = the wait), so every caller's existing
   "Xero is busy" path applies and ``ratelimit.call`` decides whether to try again.
+* **Calls kept for people** (v0.47, the user 2026-12-25): a background call (inside
+  ``ratelimit.patient()``) takes a token only while more than ``PEOPLE_RESERVE`` would be left, and
+  never takes the last of the ``SLOTS``, so a person's screen finds a call ready while a bulk publish
+  runs (it used to win every new token and leave the screen to answer "busy"). The job's pace stays
+  ``RATE_PER_MINUTE`` but for the calls people use.
 * A call with no ``Xero-Tenant-Id`` header (the connections list, the token endpoint) is not
   counted: Xero's per-organisation limits do not apply to it.
 
@@ -54,6 +59,8 @@ RATE_PER_MINUTE = 50.0
 BURST = 10.0
 #: Calls at once per organisation (Xero allows 5).
 SLOTS = 4
+#: Tokens a background call (inside ``ratelimit.patient()``) leaves for people's calls.
+PEOPLE_RESERVE = 2.0
 #: The longest a call waits for its turn while a person waits for the answer.
 QUICK_WAIT_SECONDS = 10.0
 #: How often a call waiting for a slot looks again.
@@ -140,9 +147,10 @@ def close() -> None:
 # ---- budget and slots ----------------------------------------------------------------------------
 
 
-def _take_token(org: str) -> float:
+def _take_token(org: str, reserve: float = 0.0) -> float:
     """One token from ``org``'s budget: 0 when taken, else the seconds until one comes (nothing
-    taken). One short transaction on the gate's connection."""
+    taken). ``reserve``: tokens that must be left after it (a background call's
+    ``PEOPLE_RESERVE``). One short transaction on the gate's connection."""
     schema = _schema()
     table = f"{schema}.xero_rate_budget"
     rate = RATE_PER_MINUTE / 60.0
@@ -173,7 +181,7 @@ def _take_token(org: str) -> float:
                 row = cur.fetchone()
             tokens, elapsed = float(row[0]), max(0.0, float(row[1]))
             available = min(BURST, tokens + elapsed * rate)
-            taken = available >= 1.0
+            taken = available >= 1.0 + reserve
             left = available - 1.0 if taken else available
             cur.execute(
                 f"UPDATE {table} SET tokens = %s, refilled_at = now() WHERE xero_org_id = %s",
@@ -183,17 +191,17 @@ def _take_token(org: str) -> float:
         except BaseException:
             cur.execute("ROLLBACK")
             raise
-    return 0.0 if taken else (1.0 - available) / rate
+    return 0.0 if taken else (1.0 + reserve - available) / rate
 
 
 def _slot_key(org: str, slot: int) -> str:
     return f"xero-slot:{org}:{slot}"
 
 
-def _try_slot(org: str) -> int | None:
+def _try_slot(org: str, slots: int = SLOTS) -> int | None:
     conn = _connection()
     with conn.cursor() as cur:
-        for slot in range(SLOTS):
+        for slot in range(slots):
             cur.execute(
                 "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", [_slot_key(org, slot)]
             )
@@ -230,11 +238,14 @@ def turn(org: str) -> Iterator[None]:
     """Hold one of ``org``'s calls: a token from its budget and a slot, waiting as allowed; raises
     :class:`GateBusy` when the turn is further away. The slot is released when the block ends."""
     limit = _wait_limit()
+    background = ratelimit.allowance() is not None
+    reserve = PEOPLE_RESERVE if background else 0.0
+    slots = SLOTS - 1 if background else SLOTS
     waited = 0.0
     try:
         steps = 0
         while True:
-            wait = _take_token(org)
+            wait = _take_token(org, reserve)
             if wait <= 0:
                 break
             close()  # nothing is held while it waits for a token: no idle connection meanwhile
@@ -244,13 +255,13 @@ def turn(org: str) -> Iterator[None]:
             steps += 1
         polls = 0
         while True:
-            slot = _try_slot(org)
+            slot = _try_slot(org, slots)
             if slot is not None:
                 break
             waited = _wait(
                 org,
                 SLOT_POLL_SECONDS,
-                f"{SLOTS} calls already running",
+                f"{slots} calls already running",
                 waited,
                 limit,
                 log=polls == 0,
