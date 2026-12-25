@@ -12,7 +12,7 @@ bills spend the minute in seconds. :func:`send` is the one way a service calls X
   (``xero-slot:<org>:<n>``) while the call runs; a call waits for a free slot.
 * **How long it waits:** while a person waits for the answer, ``QUICK_WAIT_SECONDS`` a call; inside
   ``ratelimit.patient()`` (a publish worker, a file re-send) what the block still allows, counted
-  against its budget. Each wait is logged once, at WARNING. When the wait would be longer, the call is not
+  against its budget. Each wait is logged once, at INFO (v0.48: ordinary pacing, not a problem). When the wait would be longer, the call is not
   sent and answers as Xero's own 429 does (``Retry-After`` = the wait), so every caller's existing
   "Xero is busy" path applies and ``ratelimit.call`` decides whether to try again.
 * **Calls kept for people** (v0.47, the user 2026-12-25): a background call (inside
@@ -227,7 +227,7 @@ def _wait(
     if waited + seconds > limit:
         raise GateBusy(org, seconds)
     if log:
-        logger.warning("Xero budget for org %s: %s; waiting %.1f s", org, why, seconds)
+        logger.info("Xero budget for org %s: %s; waiting %.1f s", org, why, seconds)
     ratelimit.sleep(seconds)
     ratelimit.spend(seconds)
     return waited + seconds

@@ -264,12 +264,15 @@ def test_a_wait_for_the_budget_is_logged_once_not_at_every_step(db, xero, monkey
     took each new token first (v0.46: one line per wait)."""
     answers = iter([1.2, 1.2, 1.2, 0.0])
     monkeypatch.setattr(xero_gate, "_take_token", lambda org, reserve=0.0: next(answers))
-    with caplog.at_level("WARNING", logger="minty_shared.xero_gate"):
+    with caplog.at_level("INFO", logger="minty_shared.xero_gate"):
         assert _call().status_code == 200
     assert db.slept == [pytest.approx(1.2)] * 3
-    assert [r.getMessage() for r in caplog.records if "no call left" in r.getMessage()] == [
+    waits = [r for r in caplog.records if "no call left" in r.getMessage()]
+    assert [r.getMessage() for r in waits] == [
         f"Xero budget for org {ORG}: no call left this minute; waiting 1.2 s"
     ]
+    # TESTING 2026-12-25: a wait is ordinary pacing (about 45 lines a 15-bill Republish) - INFO
+    assert [r.levelname for r in waits] == ["INFO"]
 
 
 def test_a_call_held_back_closes_its_connection(db, xero):
