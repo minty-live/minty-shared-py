@@ -113,6 +113,21 @@ def test_each_wait_is_logged(slept, caplog):
     assert "GET Contacts" in caplog.text and "minute" in caplog.text and "2 s" in caplog.text
 
 
+def test_a_429_minty_held_back_is_logged_as_not_sent_to_xero(slept, caplog):
+    """dev 2026-12-24: every "rate limited (429, minute limit)" line was the Xero gate's own
+    stand-in (``X-Minty-Gate: busy``), read as Xero refusing (v0.46)."""
+    held = {"Retry-After": "5", "X-Rate-Limit-Problem": "minute", "X-Minty-Gate": "busy"}
+    with caplog.at_level("WARNING", logger="minty_shared.ratelimit"):
+        ratelimit.call(_sender(_Answer(429, held)), what="Xero GET Contacts")
+        with ratelimit.patient():
+            ratelimit.call(_sender(_Answer(429, held), _Answer(200)), what="Xero GET Accounts")
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2
+    assert all("not sent to Xero" in line and "rate limited" not in line for line in lines)
+    assert "Xero GET Contacts" in lines[0] and "not waited for" in lines[0]
+    assert "Xero GET Accounts" in lines[1] and "waiting 5 s" in lines[1]
+
+
 def test_patience_ends_with_its_block(slept):
     with ratelimit.patient():
         pass

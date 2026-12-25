@@ -12,7 +12,7 @@ bills spend the minute in seconds. :func:`send` is the one way a service calls X
   (``xero-slot:<org>:<n>``) while the call runs; a call waits for a free slot.
 * **How long it waits:** while a person waits for the answer, ``QUICK_WAIT_SECONDS`` a call; inside
   ``ratelimit.patient()`` (a publish worker, a file re-send) what the block still allows, counted
-  against its budget. Each wait is logged at WARNING. When the wait would be longer, the call is not
+  against its budget. Each wait is logged once, at WARNING. When the wait would be longer, the call is not
   sent and answers as Xero's own 429 does (``Retry-After`` = the wait), so every caller's existing
   "Xero is busy" path applies and ``ratelimit.call`` decides whether to try again.
 * A call with no ``Xero-Tenant-Id`` header (the connections list, the token endpoint) is not
@@ -232,12 +232,16 @@ def turn(org: str) -> Iterator[None]:
     limit = _wait_limit()
     waited = 0.0
     try:
+        steps = 0
         while True:
             wait = _take_token(org)
             if wait <= 0:
                 break
             close()  # nothing is held while it waits for a token: no idle connection meanwhile
-            waited = _wait(org, wait, "no call left this minute", waited, limit)
+            # One line per wait, not per step (v0.46: callers that lost each new token to another
+            # logged every 1.2 s, dozens of lines a minute)
+            waited = _wait(org, wait, "no call left this minute", waited, limit, log=steps == 0)
+            steps += 1
         polls = 0
         while True:
             slot = _try_slot(org)

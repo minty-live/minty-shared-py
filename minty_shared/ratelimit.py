@@ -115,6 +115,19 @@ def _wait_for(answer: Any) -> float | None:
     return seconds
 
 
+#: The header ``minty_shared.django.xero_gate`` puts on the 429 it answers without calling Xero.
+HELD_BACK_HEADER = "X-Minty-Gate"
+
+
+def _why(answer: Any) -> str:
+    """The log's words for a 429: the service's limit, or Minty's own hold-back (v0.46: the dev
+    logs of 2026-12-24 read the Xero gate's stand-in as Xero refusing)."""
+    headers = _headers(answer)
+    if str(headers.get(HELD_BACK_HEADER) or "").strip().lower() == "busy":
+        return "held back by Minty's shared Xero budget (429, not sent to Xero)"
+    return f"rate limited (429, {headers.get('X-Rate-Limit-Problem') or 'unspecified'} limit)"
+
+
 def call[R](send: Callable[[], R], *, what: str) -> R:
     """``send()``, sent again after each 429 the limits allow waiting for; the last answer."""
     tries = PATIENT_TRIES if _patience.get() is not None else QUICK_TRIES
@@ -123,14 +136,14 @@ def call[R](send: Callable[[], R], *, what: str) -> R:
         if getattr(answer, "status_code", None) != 429 or attempt == tries:
             return answer
         wait = _wait_for(answer)
-        problem = _headers(answer).get("X-Rate-Limit-Problem") or "unspecified"
+        why = _why(answer)
         if wait is None:
-            logger.warning("%s: rate limited (429, %s limit); not waited for", what, problem)
+            logger.warning("%s: %s; not waited for", what, why)
             return answer
         logger.warning(
-            "%s: rate limited (429, %s limit); waiting %g s, then try %d of %d",
+            "%s: %s; waiting %g s, then try %d of %d",
             what,
-            problem,
+            why,
             wait,
             attempt + 1,
             tries,

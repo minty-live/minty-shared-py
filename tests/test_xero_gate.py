@@ -259,6 +259,19 @@ def test_no_connection_is_held_while_waiting_for_the_budget(db, xero, monkeypatc
     assert db.open_connections() == 0
 
 
+def test_a_wait_for_the_budget_is_logged_once_not_at_every_step(db, xero, monkeypatch, caplog):
+    """dev 2026-12-24: one WARNING per 1.2 s step per caller, dozens a minute, while other callers
+    took each new token first (v0.46: one line per wait)."""
+    answers = iter([1.2, 1.2, 1.2, 0.0])
+    monkeypatch.setattr(xero_gate, "_take_token", lambda org: next(answers))
+    with caplog.at_level("WARNING", logger="minty_shared.xero_gate"):
+        assert _call().status_code == 200
+    assert db.slept == [pytest.approx(1.2)] * 3
+    assert [r.getMessage() for r in caplog.records if "no call left" in r.getMessage()] == [
+        f"Xero budget for org {ORG}: no call left this minute; waiting 1.2 s"
+    ]
+
+
 def test_a_call_held_back_closes_its_connection(db, xero):
     other = FakeConn(db)
     for slot in range(xero_gate.SLOTS):
